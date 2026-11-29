@@ -1,0 +1,32 @@
+# Shipped defaults. Every operator-owned value is empty on purpose: jidoka never
+# invents prices, model tiers, budgets, permissions, or bot markers. Override in
+# ~/.jidoka/config.toml (or $JIDOKA_HOME/config.toml), then <repo>/.jidoka/config.toml.
+# An empty string means "not set".
+
+[pricing]
+
+[pricing_meta]
+
+[billing]
+
+[quota]
+
+[budgets]
+
+[gate_profiles]
+
+[diff_classes]
+
+[operator]
+timezone = ""
+quiet_hours = []
+away_gap_minutes = 0
+
+[telemetry]
+bot_markers = []
+t3_state_db = ""
+
+[telemetry.extra_roots]
+claude = []
+codex = []
+agy = []

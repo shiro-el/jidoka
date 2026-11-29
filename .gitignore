@@ -1,0 +1,20 @@
+# Local planning / scratch (never committed)
+.scratch/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local runtime / eval outputs
+.eval-results/
+*.sqlite
+*.db
+
+# Local skill review translations (keep README.ko.md tracked)
+skills/**/*.ko.*

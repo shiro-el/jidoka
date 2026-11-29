@@ -1,0 +1,6 @@
+{
+  "name": "jidoka",
+  "version": "0.1.0",
+  "description": "Industrial Engineering skillset and multi-vendor telemetry CLI for agentic software delivery",
+  "skills": "./skills"
+}

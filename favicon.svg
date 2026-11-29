@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .bg { fill: #faf8f3; stroke: #d6d1c4; }
+    .diag { fill: #18181b; }
+    .fwd { fill: #9a9589; }
+    .empty { fill: #e5e1d6; }
+    .tear { fill: #d93829; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #18181b; stroke: #2c2c34; }
+      .diag { fill: #f4f1e8; }
+      .fwd { fill: #8b887e; }
+      .empty { fill: #2e2e36; }
+    }
+  </style>
+  <rect class="bg" x="1" y="1" width="62" height="62" rx="12" stroke-width="2"/>
+  <rect class="diag" x="11.5" y="11.5" width="8" height="8"/>
+  <rect class="empty" x="22.5" y="11.5" width="8" height="8"/>
+  <rect class="empty" x="33.5" y="11.5" width="8" height="8"/>
+  <rect class="tear" x="44.5" y="11.5" width="8" height="8"/>
+  <rect class="fwd" x="11.5" y="22.5" width="8" height="8"/>
+  <rect class="diag" x="22.5" y="22.5" width="8" height="8"/>
+  <rect class="empty" x="33.5" y="22.5" width="8" height="8"/>
+  <rect class="empty" x="44.5" y="22.5" width="8" height="8"/>
+  <rect class="empty" x="11.5" y="33.5" width="8" height="8"/>
+  <rect class="fwd" x="22.5" y="33.5" width="8" height="8"/>
+  <rect class="diag" x="33.5" y="33.5" width="8" height="8"/>
+  <rect class="empty" x="44.5" y="33.5" width="8" height="8"/>
+  <rect class="empty" x="11.5" y="44.5" width="8" height="8"/>
+  <rect class="empty" x="22.5" y="44.5" width="8" height="8"/>
+  <rect class="fwd" x="33.5" y="44.5" width="8" height="8"/>
+  <rect class="diag" x="44.5" y="44.5" width="8" height="8"/>
+</svg>

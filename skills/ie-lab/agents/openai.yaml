@@ -1,0 +1,8 @@
+interface:
+  display_name: "IE Lab"
+  short_description: "Industrial Engineering research lab for software engineering and agentic workflows"
+  brand_color: "#2563EB"
+  default_prompt: "Use $ie-lab to frame this engineering problem, inspect reality, and run the right IE analysis."
+
+policy:
+  allow_implicit_invocation: true
