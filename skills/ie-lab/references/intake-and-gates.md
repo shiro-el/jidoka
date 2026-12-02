@@ -4,6 +4,7 @@ Load this reference when starting a new study. Intake is an **iterative conversa
 
 ## 1. Conversational Framing Techniques
 
+- **Check observable facts before asking:** Before sending intake questions, run fast read-only probes for anything directly observable — e.g. `jidoka quota` (remaining subscription quota and regular reset windows), `jidoka config --repo <path>`, or repo/git status — and state those observed numbers up front. Only ask the client for unobservable context (such as an externally announced bonus reset, priorities, or human attention limits).
 - **Symptom, not cause or solution:** If the client says *"We need to downgrade our reviewer"* or *"We need to split into 4 worktrees"*, treat that as a candidate alternative, not the problem statement. Ask what observable symptom triggered it.
 - **Fundamental vs Means Objectives:** For every metric or goal the client mentions, ask *"Why is that important?"* until you separate **fundamental objectives** (what truly matters in this decision context) from **means objectives** (levers that affect them).
 - **WHATs first, HOWs later:** Define the operational need and technical performance measures (TPMs) before debating implementation mechanisms.
