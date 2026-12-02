@@ -1,8 +1,9 @@
 import json
 import os
 import sqlite3
+import time
 
-from jidoka.telemetry.base import AGY, CLAUDE, CODEX
+from jidoka.telemetry.base import AGY, CLAUDE, CODEX, ms
 
 T3_PROVIDERS = {'claudeAgent': CLAUDE, 'codex': CODEX, 'antigravity': AGY}
 
@@ -67,7 +68,7 @@ def refresh_meta(db, t3_db):
     if not native_to_t3:
         return extra_roots
 
-    db.x('BEGIN')
+    db.begin()
     rows = db.x('''SELECT id, source_id, external_id, t3_thread_id, workdir_id, ai_title, git_branch,
                           relation, parent_session_id
                      FROM session''').fetchall()
@@ -111,4 +112,111 @@ def refresh_meta(db, t3_db):
                      (psid, t_rel or 'subagent', sid))
     db.x('COMMIT')
     return extra_roots
+
+
+def _pick_session_for_thread(sessions: list[tuple[int, int | None, int | None]], ts_ms: int) -> int | None:
+    if not sessions:
+        return None
+    for sid, started, ended in sessions:
+        if started is not None and started <= ts_ms and (ended is None or ts_ms <= ended + 60_000):
+            return sid
+    return sessions[-1][0]
+
+
+def extract_waits(db, t3_db) -> dict[str, int]:
+    """Extract approval gate and run dispatch wait intervals from T3 statev2.sqlite.
+
+    Isolated from refresh_meta so missing projection tables in older T3 DBs never
+    affect thread/repo linking. Skips unresolved requests and excludes human
+    user_input prompts from the approval bucket.
+    """
+    if not t3_db or not os.path.exists(t3_db):
+        return {'approval_waits': 0, 'dispatch_waits': 0}
+    try:
+        t3 = sqlite3.connect(f'file:{t3_db}?mode=ro', uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return {'approval_waits': 0, 'dispatch_waits': 0}
+
+    approvals: list[tuple[str, str, int, int]] = []
+    dispatches: list[tuple[str, str, int, int]] = []
+    try:
+        try:
+            for req_id, thread_id, kind, created_at, resolved_at in t3.execute(
+                '''SELECT runtime_request_id, thread_id, kind, created_at, resolved_at
+                   FROM orchestration_v2_projection_runtime_requests
+                   WHERE resolved_at IS NOT NULL'''
+            ):
+                if not req_id or kind == 'user_input':
+                    continue
+                start_ms = ms(created_at)
+                end_ms = ms(resolved_at)
+                if start_ms is not None and end_ms is not None and end_ms >= start_ms:
+                    approvals.append((str(req_id), str(thread_id or ''), start_ms, end_ms))
+        except sqlite3.Error:
+            pass
+
+        try:
+            for run_id, thread_id, requested_at, pj in t3.execute(
+                '''SELECT run_id, thread_id, requested_at, payload_json
+                   FROM orchestration_v2_projection_runs'''
+            ):
+                if not run_id or not pj:
+                    continue
+                try:
+                    d = json.loads(pj)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                start_ms = ms(requested_at)
+                end_ms = ms(d.get('startedAt'))
+                if start_ms is not None and end_ms is not None and end_ms >= start_ms:
+                    dispatches.append((str(run_id), str(thread_id or ''), start_ms, end_ms))
+        except sqlite3.Error:
+            pass
+    finally:
+        t3.close()
+
+    by_thread: dict[str, list[tuple[int, int | None, int | None]]] = {}
+    for sid, tid, started, ended in db.x(
+        '''SELECT id, t3_thread_id, started_at, ended_at
+           FROM session
+           WHERE t3_thread_id IS NOT NULL
+           ORDER BY coalesce(started_at, 0) ASC, id ASC'''
+    ).fetchall():
+        by_thread.setdefault(tid, []).append((sid, started, ended))
+
+    db.begin()
+    try:
+        for req_id, tid, start_ms, end_ms in approvals:
+            sid = _pick_session_for_thread(by_thread.get(tid, []), start_ms)
+            db.x(
+                '''INSERT INTO wait_interval(external_id, session_id, work_item_id, start_ms, end_ms, bucket)
+                   VALUES (?, ?, NULL, ?, ?, 'approval')
+                   ON CONFLICT(external_id) DO UPDATE SET
+                     session_id = coalesce(excluded.session_id, wait_interval.session_id),
+                     start_ms   = excluded.start_ms,
+                     end_ms     = excluded.end_ms,
+                     bucket     = excluded.bucket''',
+                (f't3-approval:{req_id}', sid, start_ms, end_ms),
+            )
+        for run_id, tid, start_ms, end_ms in dispatches:
+            sid = _pick_session_for_thread(by_thread.get(tid, []), start_ms)
+            db.x(
+                '''INSERT INTO wait_interval(external_id, session_id, work_item_id, start_ms, end_ms, bucket)
+                   VALUES (?, ?, NULL, ?, ?, 'dispatch')
+                   ON CONFLICT(external_id) DO UPDATE SET
+                     session_id = coalesce(excluded.session_id, wait_interval.session_id),
+                     start_ms   = excluded.start_ms,
+                     end_ms     = excluded.end_ms,
+                     bucket     = excluded.bucket''',
+                (f't3-run:{run_id}', sid, start_ms, end_ms),
+            )
+        db.set_meta('last_sync:t3_waits', str(int(time.time() * 1000)))
+        db.x('COMMIT')
+    except BaseException:
+        db.x('ROLLBACK')
+        raise
+
+    return {'approval_waits': len(approvals), 'dispatch_waits': len(dispatches)}
 

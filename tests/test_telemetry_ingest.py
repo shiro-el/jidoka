@@ -170,3 +170,22 @@ def test_ingest_with_fresh_raw_db_initializes_raw_table(cli, tmp_path):
     r = cli.ok('ingest', '--raw', fresh_raw).json
     assert r['lines'] == 1
     assert fresh_raw.exists()
+
+
+def test_ingest_if_idle_skips_when_locked_and_path_reports_last_sync(cli):
+    """Catches overlapping scheduled ingests failing with SQLite lock errors and path omitting freshness metadata."""
+    import fcntl
+
+    build_corpus(cli.home)
+    cli.ok('ingest')
+    path_info = cli.ok('path').json
+    assert isinstance(path_info['last_sync'].get('logs'), int)
+
+    lock_file = Path(path_info['sessions']).parent / '.ingest.lock'
+    with lock_file.open('a+') as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            skipped = cli.ok('ingest', '--if-idle').json
+            assert skipped['skipped'] == 'locked'
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

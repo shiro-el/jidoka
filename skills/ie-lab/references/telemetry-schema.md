@@ -6,13 +6,15 @@ Load this reference whenever a study queries `~/.jidoka/sessions.db` or reads `~
 
 All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overrides `~/.jidoka/`):
 
-- `jidoka path` — Print `home`, `data_dir`, `sessions`, and `raw` DB paths.
+- `jidoka path` — Print `home`, `data_dir`, `sessions`, `raw` DB paths, and `last_sync` freshness timestamps from `meta`.
 - `jidoka workspace --repo <path>` — Resolve/create `~/.jidoka/projects/<repo-slug>/` (or `<repo>/.jidoka/` if opted in).
 - `jidoka init --in-repo --repo <path>` — Opt a repo into `<repo>/.jidoka/`.
 - `jidoka config --repo <path>` — Print merged config (`default` < `~/.jidoka/config.toml` < `<repo>/.jidoka/config.toml`) plus `contexts` (`~/.jidoka/operator.md`, repo `context.md`) with `stale` flags.
-- `jidoka ingest [--repo <path>] [--t3-db <path>]` — Incrementally load Claude Code, Codex, and Antigravity logs into `~/.jidoka/sessions.db`. Never pass `--full` casually (it deletes and rebuilds the DB).
-- `jidoka ingest --git <repo> [--github-jobs <path>] [--github-prs <path>] [--with-logs]` — Enrich `work_item`, `work_item_file`, `verdict`, `wait_interval`, and `defect_escape`. Note: passing enrichment flags alone skips agent log ingestion unless `--with-logs` is also passed.
+- `jidoka ingest [--repo <path>] [--t3-db <path>] [--if-idle] [--no-git] [--no-github]` — Incrementally load Claude Code, Codex, and Antigravity logs, extract T3 `approval`/`dispatch` waits, incrementally enrich discovered local git repos, and (when `[telemetry.github].repos` is configured) incrementally sync GitHub PRs and Actions `?filter=all` jobs via `gh`. `--if-idle` exits `0` with `{"skipped": "locked"}` if another ingest holds the lock. Never pass `--full` casually (it deletes and rebuilds the DB).
+- `jidoka ingest --git <repo> | --github | --github-repo <owner/repo> | --github-jobs <path> | --github-prs <path> [--with-logs]` — Run targeted git or GitHub enrichment (pass `--with-logs` to also ingest agent logs in the same run).
 - `jidoka sql "<query>"` — Execute a read-only SQL query against `sessions.db` (or open `file:<path>?mode=ro` from Python `sqlite3`).
+- `jidoka quota [--source claude|codex|agy] [--cached] [--no-store] [--calibrate]` — Probe live subscription quota remaining and reset windows from Claude (`stream-json` `get_usage`), Codex (`app-server` `account/rateLimits/read`), and Antigravity (`agy -p "/usage"`), store snapshots in `quota_snapshot`, and optionally estimate current-window burn rates.
+- `jidoka allocate --plan <path> [--mode auto|batch|pacing|both] [--live|--cached]` — Solve Mode A batch assignment (CP-SAT) and/or Mode B multi-period reset-boundary pacing (GLOP LP) with optional `--extra opt` (`ortools`).
 
 ## 2. Canonical SQLite Views & Tables (`sessions.db`)
 
@@ -24,7 +26,8 @@ Query the canonical views rather than raw vendor columns:
 - **`v_canonical_session_coverage`**: `session_id`, `root_session_id`, `source`, `pr_link_count`, `file_edit_count`, `compaction_count`.
 - **`v_canonical_work_item`**: `id`, `repo`, `repo_key`, `pr_number`, `item_kind` (`pr` if `pr_number > 0`, else `commit`), `diff_class` (`db`|`logic`|`mechanical`|`unknown`), `files`, `additions`, `deletions`, `merged_at`.
 - **`v_canonical_session_work_item`**: `session_id`, `work_item_id` (links sessions to work items via `pr_link` and `wait_interval`).
-- **Base enrichment & action tables**: `work_item_file(work_item_id, path)`, `wait_interval(session_id, work_item_id, start_ms, end_ms, bucket)` (`ci`|`review`|`approval`|`dispatch`|`lock`|`unknown`), `verdict(work_item_id, reviewer_model, round, verdict, p_level)`, `defect_escape(work_item_id, detected_at, severity, source, discovery_delay_ms)`, `command_exec`, `action`, `compaction`, `pr_link`.
+- **`v_canonical_quota_latest`**: latest `quota_snapshot` per `(source, scope, window_id)` with `used_pct`, `remaining_pct`, `resets_at_ms`, `plan_type`, `reset_credits`.
+- **Base enrichment & action tables**: `work_item_file(work_item_id, path)`, `work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)`, `wait_interval(session_id, work_item_id, start_ms, end_ms, bucket)` (`ci`|`review`|`approval`|`dispatch`|`lock`|`unknown`; note `approval` waits are nested inside `v_canonical_turn_interval` and must not be added on top of turn wall time), `verdict(work_item_id, reviewer_model, round, verdict, p_level)`, `defect_escape(work_item_id, detected_at, severity, source, discovery_delay_ms)`, `command_exec`, `action`, `compaction`, `pr_link`.
 
 ## 3. Mandatory MSA Checks Before Trusting Telemetry
 
@@ -49,6 +52,15 @@ Before citing any telemetry number in a study, run a quick Python/SQL MSA check 
 [telemetry]
 bot_markers = []
 t3_state_db = ""
+
+[telemetry.git]
+auto = true
+lookback_days = 0                # 0 = full history on initial scan
+
+[telemetry.github]
+repos = []                       # opt-in "owner/repo" slugs synced via `gh`
+lookback_days = 30               # initial backfill window
+overlap_days = 7                 # CI rerun overlap window
 
 [operator]
 timezone = ""

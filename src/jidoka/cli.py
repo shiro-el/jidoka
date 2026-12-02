@@ -10,11 +10,19 @@ from pathlib import Path
 from jidoka import installer, skill_validator
 from jidoka.config import context_locations, load_config, load_contexts
 from jidoka.errors import EXIT_CODE_HELP, ExitCode, GateError, JidokaError, LintError, StorageError, UsageError
-from jidoka.telemetry.base import SOURCE_NAMES
+from jidoka.telemetry.base import SOURCE_NAMES, ms
 from jidoka.telemetry.db import DATABASES, DB, data_dir, db_path
-from jidoka.telemetry.git_enrich import ingest_git
+from jidoka.telemetry.git_enrich import discover_local_git_repos, ingest_git
 from jidoka.telemetry.github_enrich import ingest_github_jobs, ingest_github_prs
-from jidoka.telemetry.ingest import IngestSettings, run_ingest, standard_roots
+from jidoka.telemetry.github_sync import GitHubSyncError, sync_github_repo
+from jidoka.telemetry.ingest import IngestSettings, ingest_lock, run_ingest, standard_roots
+from jidoka.telemetry.quota import (
+    QUOTA_SOURCES,
+    probe_all,
+    read_latest_quota,
+    store_quota_snapshots,
+    window_to_json,
+)
 from jidoka.workspace import ensure_workspace, init_in_repo, jidoka_home, repo_root
 
 DEFAULT_MAX_OUTPUT_BYTES = 30_000
@@ -111,55 +119,141 @@ def ingest_settings(args: argparse.Namespace) -> IngestSettings:
 
 
 def ingest(args: argparse.Namespace) -> dict:
+    cfg = load_config(repo_root(args.repo))
     settings = ingest_settings(args)
     git_paths = getattr(args, 'git', []) or []
     gh_jobs_paths = getattr(args, 'github_jobs', []) or []
     gh_prs_paths = getattr(args, 'github_prs', []) or []
-    has_enrichment = bool(git_paths or gh_jobs_paths or gh_prs_paths)
-    run_logs = not has_enrichment or bool(
+    gh_repos_arg = getattr(args, 'github_repo', []) or []
+    gh_explicit = bool(getattr(args, 'github', False) or gh_repos_arg)
+    no_git = bool(getattr(args, 'no_git', False))
+    no_github = bool(getattr(args, 'no_github', False))
+    if_idle = bool(getattr(args, 'if_idle', False))
+
+    if gh_explicit and no_github:
+        raise UsageError('cannot combine --github/--github-repo with --no-github')
+
+    has_explicit_enrichment = bool(git_paths or gh_jobs_paths or gh_prs_paths or gh_explicit)
+    run_logs = not has_explicit_enrichment or bool(
         getattr(args, 'with_logs', False)
         or args.full or args.extra_root or args.t3_db or args.bot_marker or args.recompute_bots or args.limit
     )
 
+    github_targets: list[str] = []
+    if not no_github:
+        if gh_repos_arg:
+            github_targets = list(dict.fromkeys(gh_repos_arg))
+        elif gh_explicit or (run_logs and cfg.github_repos):
+            github_targets = list(dict.fromkeys(cfg.github_repos))
+    if gh_explicit and not github_targets:
+        raise UsageError(
+            'no GitHub repositories configured; pass --github-repo OWNER/REPO or set [telemetry.github].repos'
+        )
+
+    run_auto_git = run_logs and cfg.git_auto and not no_git and not git_paths
+
     try:
-        result = run_ingest(settings) if run_logs else {'db': str(settings.db), 'raw': str(settings.raw)}
+        with ingest_lock(settings.db, if_idle=if_idle) as acquired:
+            if not acquired:
+                return {'skipped': 'locked', 'db': str(settings.db)}
+
+            result = run_ingest(settings) if run_logs else {'db': str(settings.db), 'raw': str(settings.raw)}
+            result['logs_ingested'] = run_logs
+
+            needs_db = bool(git_paths or gh_jobs_paths or gh_prs_paths or run_auto_git or github_targets)
+            if not needs_db:
+                return result
+
+            default_repo = repo_root(args.repo).name if args.repo.is_dir() else None
+            settings.db.parent.mkdir(parents=True, exist_ok=True)
+            db = DB(str(settings.db), str(settings.raw))
+            try:
+                enrichment: dict[str, list[dict]] = {}
+                if git_paths:
+                    enrichment['git'] = [ingest_git(db, p) for p in git_paths]
+                elif run_auto_git:
+                    discovered_repos = discover_local_git_repos(db)
+                    if discovered_repos:
+                        git_results: list[dict] = []
+                        git_errors: list[dict] = []
+                        for repo_dir in discovered_repos:
+                            try:
+                                git_results.append(
+                                    ingest_git(db, repo_dir, incremental=True, lookback_days=cfg.git_lookback_days)
+                                )
+                            except (JidokaError, OSError) as e:
+                                print(f'jidoka: auto-git skipped {repo_dir}: {e}', file=sys.stderr)
+                                git_errors.append({'path': str(repo_dir), 'error': str(e)})
+                        if git_results:
+                            enrichment['git'] = git_results
+                        if git_errors:
+                            enrichment['git_errors'] = git_errors
+                if gh_jobs_paths:
+                    enrichment['github_jobs'] = [
+                        ingest_github_jobs(db, p, default_repo=default_repo) for p in gh_jobs_paths
+                    ]
+                if gh_prs_paths:
+                    enrichment['github_prs'] = [
+                        ingest_github_prs(db, p, default_repo=default_repo) for p in gh_prs_paths
+                    ]
+                if github_targets:
+                    gh_results: list[dict] = []
+                    gh_errors: list[dict] = []
+                    for slug in github_targets:
+                        try:
+                            gh_results.append(
+                                sync_github_repo(
+                                    db,
+                                    slug,
+                                    lookback_days=cfg.github_lookback_days,
+                                    overlap_days=cfg.github_overlap_days,
+                                )
+                            )
+                        except GitHubSyncError as e:
+                            print(f'jidoka: github sync skipped {slug}: {e}', file=sys.stderr)
+                            gh_errors.append({'repo': slug, 'error': str(e)})
+                    if gh_results:
+                        enrichment['github'] = gh_results
+                    if gh_errors:
+                        enrichment['github_errors'] = gh_errors
+                result['session_count_in_db'] = int(db.one('SELECT count(*) FROM session') or 0)
+            finally:
+                db.c.close()
+
+            if enrichment:
+                result['enrichment'] = enrichment
+            return result
     except (OSError, sqlite3.DatabaseError) as e:
         raise StorageError(f'ingest into {settings.db} failed: {e}') from e
-    result['logs_ingested'] = run_logs
 
-    if not has_enrichment:
-        return result
 
-    default_repo = repo_root(args.repo).name if args.repo.is_dir() else None
+def _read_last_sync(path: Path) -> dict[str, int | str]:
+    if not path.exists():
+        return {}
     try:
-        settings.db.parent.mkdir(parents=True, exist_ok=True)
-        db = DB(str(settings.db), str(settings.raw))
-    except (OSError, sqlite3.DatabaseError) as e:
-        raise StorageError(f'open {settings.db} failed: {e}') from e
-
+        c = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2.0)
+    except (OSError, sqlite3.Error):
+        return {}
     try:
-        enrichment: dict[str, list[dict]] = {}
-        if git_paths:
-            enrichment['git'] = [ingest_git(db, p) for p in git_paths]
-        if gh_jobs_paths:
-            enrichment['github_jobs'] = [ingest_github_jobs(db, p, default_repo=default_repo) for p in gh_jobs_paths]
-        if gh_prs_paths:
-            enrichment['github_prs'] = [ingest_github_prs(db, p, default_repo=default_repo) for p in gh_prs_paths]
-        result['session_count_in_db'] = int(db.one('SELECT count(*) FROM session') or 0)
-    except (OSError, sqlite3.DatabaseError) as e:
-        raise StorageError(f'enrich {settings.db} failed: {e}') from e
+        rows = c.execute("SELECT key, value FROM meta WHERE key LIKE 'last_sync:%' ORDER BY key").fetchall()
+    except sqlite3.Error:
+        return {}
     finally:
-        db.c.close()
-
-    result['enrichment'] = enrichment
-    return result
+        c.close()
+    out: dict[str, int | str] = {}
+    for k, v in rows:
+        name = k.removeprefix('last_sync:')
+        out[name] = int(v) if isinstance(v, str) and v.isdigit() else v
+    return out
 
 
 def cmd_path(args: argparse.Namespace) -> dict:
+    sessions = db_path('sessions')
     return {
         'home': str(jidoka_home()),
         'data_dir': str(data_dir()),
         **{name: str(db_path(name)) for name in DATABASES},
+        'last_sync': _read_last_sync(sessions),
     }
 
 
@@ -179,6 +273,205 @@ def cmd_sql(args: argparse.Namespace) -> dict:
     finally:
         c.close()
     return {'columns': [d[0] for d in cur.description or ()], 'rows': rows, 'row_count': len(rows)}
+
+
+def _operator_schedule(cfg) -> tuple[str | None, list[str]]:
+    op = cfg.values.get('operator') or {}
+    tz = op.get('timezone') or None
+    quiet = list(op.get('quiet_hours') or [])
+    return tz, quiet
+
+
+def _parse_now_ms(now_arg: str | None) -> int:
+    if not now_arg:
+        return int(time.time() * 1000)
+    parsed = ms(now_arg)
+    if parsed is None:
+        raise UsageError(f'invalid --now timestamp {now_arg!r}; expected ISO-8601')
+    return parsed
+
+
+def cmd_quota(args: argparse.Namespace) -> dict:
+    cfg = load_config(repo_root(args.repo))
+    tz, quiet = _operator_schedule(cfg)
+    sources = args.source or list(QUOTA_SOURCES)
+    sessions_db = args.db or db_path('sessions')
+    raw_db = args.raw or sessions_db.parent / 'raw.db'
+    now_ms = _parse_now_ms(args.now)
+
+    stored = 0
+    errors: dict[str, str] = {}
+    if args.cached:
+        if not sessions_db.exists():
+            raise StorageError(f'{sessions_db} not found; run `jidoka quota` without --cached first')
+        try:
+            conn = sqlite3.connect(f'file:{sessions_db}?mode=ro', uri=True)
+        except (OSError, sqlite3.Error) as e:
+            raise StorageError(f'open {sessions_db}: {e}') from e
+        try:
+            windows = read_latest_quota(conn, sources=sources)
+        except sqlite3.Error as e:
+            raise StorageError(f'read quota snapshots from {sessions_db}: {e}') from e
+        finally:
+            conn.close()
+        captured_at_ms = max((w.captured_at_ms for w in windows), default=now_ms)
+        mode = 'cached'
+    else:
+        probe = probe_all(sources=sources, timeout_s=args.timeout, captured_at_ms=now_ms)
+        windows = probe.windows
+        errors = probe.errors
+        captured_at_ms = probe.captured_at_ms
+        mode = 'live'
+        if not args.no_store and windows:
+            try:
+                sessions_db.parent.mkdir(parents=True, exist_ok=True)
+                with ingest_lock(sessions_db):
+                    db = DB(str(sessions_db), str(raw_db))
+                    try:
+                        stored = store_quota_snapshots(db, windows)
+                    finally:
+                        db.c.close()
+            except (OSError, sqlite3.DatabaseError) as e:
+                raise StorageError(f'store quota snapshots into {sessions_db}: {e}') from e
+
+    out: dict[str, object] = {
+        'mode': mode,
+        'captured_at_ms': captured_at_ms,
+        'stored': stored,
+        'windows': [window_to_json(w, now_ms=now_ms, timezone=tz, quiet_hours=quiet) for w in windows],
+        'errors': errors,
+    }
+    if args.calibrate:
+        from jidoka.opt import calibrate_burn_from_db
+
+        if not sessions_db.exists():
+            out['burn_calibration'] = {'error': f'{sessions_db} not found; run `jidoka ingest` first'}
+        else:
+            conn = sqlite3.connect(f'file:{sessions_db}?mode=ro', uri=True)
+            try:
+                out['burn_calibration'] = calibrate_burn_from_db(conn, windows)
+            finally:
+                conn.close()
+    return out
+
+
+def cmd_allocate(args: argparse.Namespace) -> dict:
+    from jidoka.opt import (
+        load_plan_file,
+        parse_models_from_plan,
+        parse_pools_from_plan,
+        parse_tasks_from_plan,
+        parse_workloads_from_plan,
+        pools_from_quota_windows,
+        solve_batch_allocation,
+        solve_weekly_pacing,
+    )
+
+    if args.live and args.cached:
+        raise UsageError('cannot combine --live with --cached')
+
+    cfg = load_config(repo_root(args.repo))
+    tz, quiet = _operator_schedule(cfg)
+    plan = load_plan_file(args.plan)
+    now_ms = _parse_now_ms(args.now)
+    models = parse_models_from_plan(plan.get('models'))
+
+    prot_default = float(plan.get('protection_pct', 0.0))
+    prot_by_pool = {str(k): float(v) for k, v in (plan.get('protection_by_pool') or {}).items()}
+    max_conc = {str(k): int(v) for k, v in (plan.get('max_concurrency_by_source') or {}).items()}
+
+    sessions_db = args.db or db_path('sessions')
+    raw_db = args.raw or sessions_db.parent / 'raw.db'
+    quota_errors: dict[str, str] = {}
+
+    if args.live:
+        probe = probe_all(sources=args.source or list(QUOTA_SOURCES), timeout_s=args.timeout, captured_at_ms=now_ms)
+        quota_errors = probe.errors
+        if not args.no_store and probe.windows:
+            sessions_db.parent.mkdir(parents=True, exist_ok=True)
+            with ingest_lock(sessions_db):
+                db = DB(str(sessions_db), str(raw_db))
+                try:
+                    store_quota_snapshots(db, probe.windows)
+                finally:
+                    db.c.close()
+        pools = pools_from_quota_windows(
+            probe.windows, now_ms,
+            timezone=tz, quiet_hours=quiet,
+            protection_by_pool=prot_by_pool,
+            default_protection_pct=prot_default,
+            max_concurrency_by_source=max_conc,
+        )
+        quota_source = 'live'
+    elif args.cached or not plan.get('pools'):
+        if not sessions_db.exists():
+            raise UsageError(
+                f'no pools in plan and {sessions_db} not found; pass --live, add pools to plan, or run `jidoka quota`'
+            )
+        conn = sqlite3.connect(f'file:{sessions_db}?mode=ro', uri=True)
+        try:
+            windows = read_latest_quota(conn, sources=args.source or None)
+        except sqlite3.Error as e:
+            raise StorageError(f'read quota snapshots from {sessions_db}: {e}') from e
+        finally:
+            conn.close()
+        if not windows:
+            raise UsageError('no cached quota snapshots in sessions.db; run `jidoka quota` or pass --live')
+        pools = pools_from_quota_windows(
+            windows, now_ms,
+            timezone=tz, quiet_hours=quiet,
+            protection_by_pool=prot_by_pool,
+            default_protection_pct=prot_default,
+            max_concurrency_by_source=max_conc,
+        )
+        quota_source = 'cached'
+    else:
+        pools = parse_pools_from_plan(plan['pools'], now_ms, timezone=tz, quiet_hours=quiet)
+        quota_source = 'plan'
+
+    has_tasks = bool(plan.get('tasks'))
+    has_workloads = bool(plan.get('workloads'))
+    mode = args.mode
+    if mode == 'auto':
+        if has_tasks and has_workloads:
+            mode = 'both'
+        elif has_tasks:
+            mode = 'batch'
+        elif has_workloads:
+            mode = 'pacing'
+        else:
+            raise UsageError('plan must define `tasks` (Mode A), `workloads` (Mode B), or both')
+
+    slack = args.quality_slack if args.quality_slack is not None else float(plan.get('quality_slack_ratio', 0.15))
+    horizon_hours = args.horizon_hours if args.horizon_hours is not None else plan.get('horizon_hours')
+    global_conwip = int(plan['global_conwip']) if plan.get('global_conwip') is not None else None
+    enforce_5h = bool(plan.get('enforce_five_hour', True))
+
+    result: dict[str, object] = {
+        'mode': mode,
+        'quota_source': quota_source,
+        'quota_errors': quota_errors,
+        'pool_count': len(pools),
+    }
+    if mode in ('batch', 'both'):
+        tasks = parse_tasks_from_plan(plan.get('tasks'))
+        result['batch'] = solve_batch_allocation(
+            tasks, models, pools,
+            global_conwip=global_conwip,
+            enforce_five_hour=enforce_5h,
+            quality_slack_ratio=slack,
+        )
+    if mode in ('pacing', 'both'):
+        workloads = parse_workloads_from_plan(plan.get('workloads'))
+        result['pacing'] = solve_weekly_pacing(
+            workloads, models, pools,
+            now_ms=now_ms,
+            horizon_hours=float(horizon_hours) if horizon_hours is not None else None,
+            timezone=tz,
+            quiet_hours=quiet,
+            quality_slack_ratio=slack,
+        )
+    return result
 
 
 def add_ingest_options(p: argparse.ArgumentParser) -> None:
@@ -224,10 +517,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--in-repo', action='store_true', help='opt this repository into <repo>/.jidoka/')
     p = add('ingest', ingest, 'incrementally load Claude Code, Codex, Antigravity logs and git/GitHub enrichment')
     add_ingest_options(p)
+    p.add_argument('--if-idle', action='store_true',
+                   help='exit 0 with {"skipped": "locked"} if another ingest is already running')
     p.add_argument('--with-logs', action='store_true',
-                   help='also run agent log ingestion when --git/--github-* enrichment flags are given')
+                   help='also run agent log ingestion when explicit enrichment flags are given')
     p.add_argument('--git', action='append', default=[], type=Path, metavar='REPO',
                    help='enrich work_item and defect_escape from local git history and diffs')
+    p.add_argument('--no-git', action='store_true',
+                   help='skip automatic incremental local git enrichment during log ingest')
+    p.add_argument('--github', action='store_true',
+                   help='incrementally sync PR reviews and CI jobs via `gh` for [telemetry.github].repos')
+    p.add_argument('--github-repo', action='append', default=[], metavar='OWNER/REPO',
+                   help='incrementally sync a specific GitHub repository via `gh` (repeatable)')
+    p.add_argument('--no-github', action='store_true',
+                   help='skip automatic GitHub sync even when [telemetry.github].repos is configured')
     p.add_argument('--github-jobs', action='append', default=[], type=Path, metavar='PATH',
                    help='enrich CI wait_interval from GitHub Actions ?filter=all Jobs JSON')
     p.add_argument('--github-prs', action='append', default=[], type=Path, metavar='PATH',
@@ -235,6 +538,42 @@ def build_parser() -> argparse.ArgumentParser:
     add('path', cmd_path, 'print the jidoka home and telemetry database paths')
     p = add('sql', cmd_sql, 'run a read-only SQL query against sessions.db')
     p.add_argument('query', help='SQL query to execute in read-only mode')
+    p = add('quota', cmd_quota, 'probe or read subscription quota remaining and reset windows (Claude, Codex, Agy)')
+    p.add_argument('--source', action='append', default=[], choices=QUOTA_SOURCES,
+                   help='provider source to probe or read (repeatable; default: claude, codex, agy)')
+    p.add_argument('--cached', action='store_true',
+                   help='read latest stored snapshots from v_canonical_quota_latest without live probing')
+    p.add_argument('--no-store', action='store_true', help='do not write live probe snapshots to sessions.db')
+    p.add_argument('--calibrate', action='store_true',
+                   help='also compute empirical burn-rate estimates from current-window sessions.db telemetry')
+    p.add_argument('--timeout', type=float, default=15.0, help='per-provider live probe timeout in seconds')
+    p.add_argument('--now', help='override reference ISO-8601 timestamp for reset headroom calculation')
+    p.add_argument('--db', type=Path, help='sessions database (default: ~/.jidoka/sessions.db)')
+    p.add_argument('--raw', type=Path, help='raw line store (default: <db dir>/raw.db)')
+    p = add(
+        'allocate', cmd_allocate,
+        'optimize model and cross-vendor reviewer allocation via OR-Tools (Mode A batch CP-SAT + Mode B pacing LP)',
+    )
+    p.add_argument('--plan', required=True, type=Path, help='JSON or TOML allocation plan file')
+    p.add_argument('--mode', choices=('auto', 'batch', 'pacing', 'both'), default='auto',
+                   help='allocation mode: batch (CP-SAT), pacing (LP), both, or auto from plan contents')
+    p.add_argument('--live', action='store_true', help='probe live provider quotas before solving')
+    p.add_argument('--cached', action='store_true', help='load latest stored quota snapshots from sessions.db')
+    p.add_argument(
+        '--no-store', action='store_true',
+        help='with --live, do not persist probed snapshots to sessions.db',
+    )
+    p.add_argument('--source', action='append', default=[], choices=QUOTA_SOURCES,
+                   help='restrict live/cached quota sources (repeatable)')
+    p.add_argument('--timeout', type=float, default=15.0, help='per-provider live probe timeout in seconds')
+    p.add_argument(
+        '--quality-slack', type=float,
+        help='override Pareto quality slack ratio for balanced_pacing profile',
+    )
+    p.add_argument('--horizon-hours', type=float, help='override Mode B pacing horizon in wall hours')
+    p.add_argument('--now', help='override reference ISO-8601 timestamp')
+    p.add_argument('--db', type=Path, help='sessions database (default: ~/.jidoka/sessions.db)')
+    p.add_argument('--raw', type=Path, help='raw line store (default: <db dir>/raw.db)')
     p = add('validate-skills', cmd_validate_skills, 'validate Agent Skills directories and Claude plugin manifest')
     p.add_argument('paths', nargs='+', type=Path, help='skill directory, skills root, or repository root')
     p = add(

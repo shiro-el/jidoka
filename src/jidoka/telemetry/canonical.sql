@@ -20,6 +20,22 @@ CREATE TABLE IF NOT EXISTS work_item_file (
   PRIMARY KEY (work_item_id, path)
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS work_item_commit (
+  repo_key        TEXT NOT NULL,
+  sha             TEXT NOT NULL,
+  work_item_id    INTEGER NOT NULL REFERENCES work_item(id),
+  subject         TEXT,
+  committed_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (repo_key, sha)
+) WITHOUT ROWID;
+
+-- Canonical wait buckets and overlap rules:
+--   * ci       : GitHub Actions job dispatch/execution/rerun_delay (`gh-job:...`)
+--   * review   : GitHub PR review wait (`gh-pr:...`; starts at readyForReviewAt when present, else createdAt)
+--   * approval : T3 permission/command approval gates (`t3-approval:...`, excluding human `user_input` prompts).
+--                Nested inside v_canonical_turn_interval; subtract rather than summing with turn wall time.
+--   * dispatch : T3 agent run queue/startup latency (`t3-run:...`, requested_at -> startedAt).
+--   * lock / unknown : reserved for explicit lock instrumentation or unclassified waits.
 CREATE TABLE IF NOT EXISTS wait_interval (
   id           INTEGER PRIMARY KEY,
   external_id  TEXT NOT NULL UNIQUE,          -- enrichment-owned key, so re-runs upsert instead of duplicating
@@ -50,6 +66,7 @@ CREATE TABLE IF NOT EXISTS defect_escape (
   UNIQUE (work_item_id, source, detected_at)
 );
 
+CREATE INDEX IF NOT EXISTS ix_wic_work_item  ON work_item_commit(work_item_id);
 CREATE INDEX IF NOT EXISTS ix_wait_session   ON wait_interval(session_id, start_ms);
 CREATE INDEX IF NOT EXISTS ix_wait_item      ON wait_interval(work_item_id);
 CREATE INDEX IF NOT EXISTS ix_verdict_item   ON verdict(work_item_id);
@@ -148,3 +165,36 @@ SELECT DISTINCT session_id, work_item_id FROM (
   FROM wait_interval wi
   WHERE wi.session_id IS NOT NULL AND wi.work_item_id IS NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS quota_snapshot (
+  id             INTEGER PRIMARY KEY,
+  captured_at_ms INTEGER NOT NULL,
+  source         TEXT NOT NULL CHECK (source IN ('claude', 'codex', 'agy')),
+  scope          TEXT NOT NULL DEFAULT 'all',
+  window_id      TEXT NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('session', 'weekly', 'monthly', 'other')),
+  window_mins    INTEGER,
+  used_pct       REAL NOT NULL CHECK (used_pct >= 0 AND used_pct <= 100),
+  remaining_pct  REAL NOT NULL CHECK (remaining_pct >= 0 AND remaining_pct <= 100),
+  resets_at_ms   INTEGER,
+  plan_type      TEXT,
+  reset_credits  INTEGER,
+  UNIQUE (captured_at_ms, source, scope, window_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_quota_latest
+  ON quota_snapshot(source, scope, window_id, captured_at_ms DESC);
+
+DROP VIEW IF EXISTS v_canonical_quota_latest;
+CREATE VIEW v_canonical_quota_latest AS
+SELECT id, captured_at_ms, source, scope, window_id, kind, window_mins,
+       used_pct, remaining_pct, resets_at_ms, plan_type, reset_credits
+FROM (
+  SELECT q.*,
+         row_number() OVER (
+           PARTITION BY q.source, q.scope, q.window_id
+           ORDER BY q.captured_at_ms DESC, q.id DESC
+         ) AS rn
+  FROM quota_snapshot q
+)
+WHERE rn = 1;

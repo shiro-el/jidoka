@@ -6,8 +6,14 @@ import subprocess
 import sys
 import time
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from jidoka.telemetry import antigravity, t3
 from jidoka.telemetry.antigravity import AgyIngest
@@ -94,6 +100,34 @@ def discover_files(source_id, roots):
     return out
 
 
+@contextmanager
+def ingest_lock(db_file: Path, *, if_idle: bool = False):
+    """Advisory file lock around DB deletion and writes so concurrent ingests never collide."""
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = db_file.parent / '.ingest.lock'
+    if fcntl is None:
+        yield True
+        return
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if if_idle else 0)
+        try:
+            fcntl.flock(fd, flags)
+            acquired = True
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 def ingest_file(db, source_id, path, stats):
     st = os.stat(path)
     row = db.x('SELECT id, size, mtime_ns, byte_offset, line_count FROM ingest_file WHERE path = ?',
@@ -114,7 +148,7 @@ def ingest_file(db, source_id, path, stats):
     if row and st.st_size < row[3]:
         print(f'  ! {path} shrank; skipped (re-run with --full to rebuild)', file=sys.stderr)
         return
-    db.x('BEGIN')
+    db.begin()
     if row:
         file_id, offset, line_no = row[0], row[3], row[4]
     else:
@@ -200,7 +234,7 @@ def resolve_repos(db, extra_roots=None):
         db.x('UPDATE workdir SET repo_id = ?, repo_checked = 1 WHERE id = ?', (rid, wid))
         return rid
 
-    db.x('BEGIN')
+    db.begin()
     for wid, path in db.x('SELECT id, path FROM workdir WHERE repo_checked = 0').fetchall():
         remote = db.one('''SELECT git_remote FROM session WHERE workdir_id = ? AND git_remote IS NOT NULL
                            LIMIT 1''', (wid,))
@@ -423,12 +457,15 @@ def run_ingest(settings: IngestSettings) -> dict:
     antigravity.refresh_meta(db)
     extra_roots = t3.refresh_meta(db, settings.t3_state_db)
     resolve_repos(db, extra_roots)
-    db.x('BEGIN')
+    db.begin()
     for q in POST_SQL:
         db.x(q)
     tag_bots(db, settings.bot_markers, settings.recompute_bots)
+    db.set_meta('last_sync:logs', str(int(time.time() * 1000)))
     db.x('COMMIT')
+    t3_waits = t3.extract_waits(db, settings.t3_state_db)
     dedup = deduplicate_work_items(db.c)
     db.x('ANALYZE')
-    return {**stats, **dedup, 'discovered': len(files), 'seconds': round(time.time() - t0, 3),
-            'db': str(settings.db), 'raw': str(settings.raw)}
+    db.c.close()
+    return {**stats, **dedup, 't3_waits': t3_waits, 'discovered': len(files),
+            'seconds': round(time.time() - t0, 3), 'db': str(settings.db), 'raw': str(settings.raw)}

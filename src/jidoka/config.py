@@ -224,6 +224,26 @@ class Config:
     def extra_roots(self, source: str) -> list[str]:
         return list(self.telemetry['extra_roots'][source])
 
+    @property
+    def git_auto(self) -> bool:
+        return bool(self.telemetry['git']['auto'])
+
+    @property
+    def git_lookback_days(self) -> int:
+        return int(self.telemetry['git']['lookback_days'])
+
+    @property
+    def github_repos(self) -> list[str]:
+        return list(self.telemetry['github']['repos'])
+
+    @property
+    def github_lookback_days(self) -> int:
+        return int(self.telemetry['github']['lookback_days'])
+
+    @property
+    def github_overlap_days(self) -> int:
+        return int(self.telemetry['github']['overlap_days'])
+
 
 def load_config(repo_root: Path | None) -> Config:
     schema = default_config()
@@ -238,6 +258,12 @@ def load_config(repo_root: Path | None) -> Config:
             applied.append(path)
     if values['operator']['away_gap_minutes'] < 0:
         raise UsageError('operator.away_gap_minutes must be >= 0')
+    if values['telemetry']['git']['lookback_days'] < 0:
+        raise UsageError('telemetry.git.lookback_days must be >= 0')
+    if values['telemetry']['github']['lookback_days'] < 0:
+        raise UsageError('telemetry.github.lookback_days must be >= 0')
+    if values['telemetry']['github']['overlap_days'] < 0:
+        raise UsageError('telemetry.github.overlap_days must be >= 0')
     validate_pricing(values.get('pricing', {}))
     validate_pricing_meta(values.get('pricing_meta', {}))
     validate_billing(values.get('billing', {}))

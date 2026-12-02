@@ -29,9 +29,11 @@ Read this in [English](README.md).
 
 | 명령 | 역할 |
 |---|---|
-| `jidoka ingest` | Claude Code, Codex, Antigravity, T3 로그 및 `--git`, `--github-jobs`, `--github-prs`를 `~/.jidoka/sessions.db`와 정규 뷰(`v_canonical_*`)에 증분 적재 |
-| `jidoka path` | `~/.jidoka` 홈 및 DB 경로 출력 |
+| `jidoka ingest` | Claude Code, Codex, Antigravity, T3 로그·승인/디스패치 대기, 자동 감지된 로컬 git 증분 보강, 옵트인 GitHub PR/CI 동기화(`--github` / `[telemetry.github].repos`)를 `~/.jidoka/sessions.db`와 정규 뷰(`v_canonical_*`)에 증분 적재 |
+| `jidoka path` | `~/.jidoka` 홈, DB 경로 및 `last_sync` 최신 동기화 시각 출력 |
 | `jidoka sql "<query>"` | `~/.jidoka/sessions.db`에 대한 읽기 전용 SQL 실행 |
+| `jidoka quota` | Claude·Codex·Antigravity 실시간 구독 잔여량과 리셋 시각을 수집해 `quota_snapshot`에 저장 및 조회 |
+| `jidoka allocate` | OR-Tools(`--extra opt`) 기반 모델·교차 벤더 리뷰어 배분: 모드 A 배치 배정(CP-SAT) + 모드 B 리셋 구간별 페이싱(LP) |
 | `jidoka config` | 병합된 운영자 설정 및 정성적 맥락(`operator.md`, `context.md`) 검증·출력 |
 | `jidoka workspace` / `jidoka init` | 프로젝트 연구 워크스페이스 조회 또는 `--in-repo` 옵트인 |
 | `jidoka install-skills` / `validate-skills` | Agent Skills 설치(`~/.agents/skills`, `~/.claude/skills`) 및 계약 검증 |
@@ -44,10 +46,10 @@ Python 3.11 이상이 필요합니다. 코어 CLI는 Python 표준 라이브러�
 uv pip install -e .
 ```
 
-에이전트가 즉석 통계(`stats`)나 이산 사건 시뮬레이션(`sim`) 스크립트를 실행하거나 로컬 테스트(`dev`)를 돌릴 때 선택 의존성을 함께 설치할 수 있습니다.
+에이전트가 즉석 통계(`stats`), 이산 사건 시뮬레이션(`sim`), 제약·최적화(`opt`) 스크립트를 실행하거나 로컬 테스트(`dev`)를 돌릴 때 선택 의존성을 함께 설치할 수 있습니다.
 
 ```bash
-uv sync --extra dev --extra stats --extra sim
+uv sync --extra dev --extra stats --extra sim --extra opt
 ```
 
 ### `ie-lab` 스킬 설치

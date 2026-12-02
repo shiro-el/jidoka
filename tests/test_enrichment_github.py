@@ -217,3 +217,146 @@ def test_github_enrichment_rejects_malformed_types_with_exit_2_no_traceback(cli,
     r2 = cli.run('ingest', '--github-jobs', bad_job)
     assert r2.code == 2
     assert 'Traceback' not in r2.stderr
+
+
+def test_github_prs_uses_ready_for_review_timestamp_for_draft_pr_wait(cli, tmp_path):
+    """Catches draft coding time before readyForReviewAt being miscounted as review wait."""
+    prs_path = tmp_path / 'draft_pr.json'
+    prs_path.write_text(json.dumps([{
+        'number': 77,
+        'repo': 'acme/demo',
+        'createdAt': '2026-11-01T08:00:00Z',
+        'readyForReviewAt': '2026-11-01T10:00:00Z',
+        'mergedAt': '2026-11-01T10:30:00Z',
+        'reviews': [
+            {'author': {'login': 'rev1'}, 'state': 'APPROVED', 'submittedAt': '2026-11-01T10:20:00Z'},
+        ],
+    }]))
+    cli.ok('ingest', '--github-prs', prs_path)
+    db = Path(cli.ok('path').json['sessions'])
+    # Review wait must be 20 min (10:00 -> 10:20), not 2h 20m (08:00 -> 10:20).
+    assert query(db, "SELECT end_ms - start_ms FROM wait_interval WHERE bucket = 'review'") == [(1_200_000,)]
+
+
+def test_github_sync_graphql_prs_and_jobs_overlap_window_catches_reruns(tmp_path):
+    """Catches PR watermark cutoff, rerun detection inside overlap window, and cached run skipping."""
+    from jidoka.telemetry.db import DB
+    from jidoka.telemetry.github_sync import sync_github_jobs, sync_github_prs
+
+    db = DB(str(tmp_path / 's.db'), str(tmp_path / 'r.db'))
+    calls: list[list[str]] = []
+
+    pr_pages = [
+        {
+            'data': {
+                'repository': {
+                    'pullRequests': {
+                        'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                        'nodes': [
+                            {
+                                'number': 50,
+                                'createdAt': '2026-11-10T09:00:00Z',
+                                'updatedAt': '2026-11-10T10:30:00Z',
+                                'mergedAt': '2026-11-10T10:30:00Z',
+                                'isDraft': False,
+                                'additions': 20,
+                                'deletions': 5,
+                                'changedFiles': 1,
+                                'files': {'nodes': [{'path': 'migrations/010.sql', 'additions': 20, 'deletions': 5}]},
+                                'reviews': {'nodes': [{
+                                    'author': {'login': 'alice'},
+                                    'state': 'APPROVED',
+                                    'submittedAt': '2026-11-10T10:15:00Z',
+                                }]},
+                                'timelineItems': {'nodes': [{'createdAt': '2026-11-10T10:00:00Z'}]},
+                            },
+                            {
+                                'number': 1,
+                                'createdAt': '2026-01-01T00:00:00Z',
+                                'updatedAt': '2026-01-01T00:00:00Z',
+                                'mergedAt': '2026-01-01T01:00:00Z',
+                                'isDraft': False,
+                                'additions': 1,
+                                'deletions': 0,
+                                'changedFiles': 1,
+                                'files': {'nodes': []},
+                                'reviews': {'nodes': []},
+                                'timelineItems': {'nodes': []},
+                            },
+                        ],
+                    }
+                }
+            }
+        }
+    ]
+
+    run_attempt_state = {'attempt': 1}
+
+    def fake_runner(args: list[str]) -> str:
+        calls.append(args)
+        if args[:2] == ['api', 'graphql']:
+            return json.dumps(pr_pages[0])
+        endpoint = args[1]
+        if '/actions/runs?' in endpoint:
+            return json.dumps({
+                'workflow_runs': [{
+                    'id': 5001,
+                    'created_at': '2026-11-10T10:00:00Z',
+                    'run_attempt': run_attempt_state['attempt'],
+                    'pull_requests': [{'number': 50}],
+                }]
+            })
+        if '/actions/runs/5001/jobs?filter=all' in endpoint:
+            jobs = [{
+                'id': 801, 'run_id': 5001, 'run_attempt': 1, 'name': 'ci',
+                'conclusion': 'failure',
+                'created_at': '2026-11-10T10:00:00Z',
+                'started_at': '2026-11-10T10:00:10Z',
+                'completed_at': '2026-11-10T10:01:10Z',
+            }]
+            if run_attempt_state['attempt'] >= 2:
+                jobs.append({
+                    'id': 802, 'run_id': 5001, 'run_attempt': 2, 'name': 'ci',
+                    'conclusion': 'success',
+                    'created_at': '2026-11-10T10:03:10Z',
+                    'started_at': '2026-11-10T10:03:20Z',
+                    'completed_at': '2026-11-10T10:04:20Z',
+                })
+            return json.dumps({'jobs': jobs})
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    now_ms = 1_794_310_800_000  # 2026-11-10T11:40:00Z
+    pr_res = sync_github_prs(db, 'acme/demo', lookback_days=30, now_ms=now_ms, runner=fake_runner)
+    # PR #1 is outside 30-day lookback and cut off; PR #50 is ingested with readyForReviewAt wait (15m).
+    assert pr_res['fetched_prs'] == 1
+    assert pr_res['verdicts'] == 1
+    assert db.c.execute("SELECT end_ms - start_ms FROM wait_interval WHERE bucket = 'review'").fetchall() == [
+        (900_000,)
+    ]
+
+    # First CI sync fetches attempt 1.
+    job_res1 = sync_github_jobs(db, 'acme/demo', lookback_days=30, overlap_days=7, now_ms=now_ms, runner=fake_runner)
+    assert job_res1['runs_fetched'] == 1
+    assert job_res1['rerun_count'] == 0
+
+    # Second CI sync with unchanged attempt skips /jobs API call completely.
+    job_calls_before = sum(1 for c in calls if '/jobs?filter=all' in ' '.join(c))
+    job_res2 = sync_github_jobs(db, 'acme/demo', lookback_days=30, overlap_days=7, now_ms=now_ms, runner=fake_runner)
+    assert job_res2['runs_fetched'] == 0
+    assert job_res2['runs_skipped_cached'] == 1
+    assert sum(1 for c in calls if '/jobs?filter=all' in ' '.join(c)) == job_calls_before
+
+    # Third CI sync after a rerun (attempt 2) re-fetches ?filter=all inside the overlap window and records rerun_delay.
+    run_attempt_state['attempt'] = 2
+    job_res3 = sync_github_jobs(db, 'acme/demo', lookback_days=30, overlap_days=7, now_ms=now_ms, runner=fake_runner)
+    assert job_res3['runs_fetched'] == 1
+    assert job_res3['rerun_count'] == 1
+    assert job_res3['rerun_delay_ms'] == 120_000
+    db.c.close()
+
+
+def test_github_flag_without_configured_repos_exits_2(cli):
+    """Catches --github silently succeeding with zero repos or probing arbitrary orgs."""
+    r = cli.run('ingest', '--github')
+    assert r.code == 2
+    assert 'Traceback' not in r.stderr

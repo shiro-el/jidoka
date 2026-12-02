@@ -30,20 +30,20 @@ def _load_json(path: Path) -> object:
         raise UsageError(f'{path}: invalid JSON: {e}') from e
 
 
-def _parse_int(value: object, field: str, path: Path) -> int:
+def _parse_int(value: object, field: str, source: str | Path) -> int:
     if isinstance(value, bool) or value is None:
-        raise UsageError(f'{path}: {field} must be an integer, got {value!r}')
+        raise UsageError(f'{source}: {field} must be an integer, got {value!r}')
     if isinstance(value, int):
         return value
     if isinstance(value, str) and value.strip().lstrip('-').isdigit():
         return int(value.strip())
-    raise UsageError(f'{path}: {field} must be an integer, got {value!r}')
+    raise UsageError(f'{source}: {field} must be an integer, got {value!r}')
 
 
-def _parse_optional_int(value: object, field: str, path: Path) -> int | None:
+def _parse_optional_int(value: object, field: str, source: str | Path) -> int | None:
     if value is None:
         return None
-    return _parse_int(value, field, path)
+    return _parse_int(value, field, source)
 
 
 def _as_dict(value: object) -> dict:
@@ -117,22 +117,24 @@ def _upsert_wait_interval(
     )
 
 
-def _extract_job_envelopes(data: object, path: Path) -> list[dict]:
+def _extract_job_envelopes(data: object, source: str | Path) -> list[dict]:
     if isinstance(data, dict):
         if 'jobs' in data and isinstance(data['jobs'], list):
             return [data]
-        raise UsageError(f'{path}: GitHub jobs JSON object must contain a "jobs" list')
+        raise UsageError(f'{source}: GitHub jobs JSON object must contain a "jobs" list')
     if isinstance(data, list):
         if not data:
             return [{'jobs': []}]
         if all(isinstance(x, dict) and 'jobs' in x for x in data):
             for idx, env in enumerate(data):
                 if not isinstance(env['jobs'], list):
-                    raise UsageError(f'{path}: envelope[{idx}].jobs must be a list')
+                    raise UsageError(f'{source}: envelope[{idx}].jobs must be a list')
             return data
         if all(isinstance(x, dict) for x in data):
             return [{'jobs': data}]
-    raise UsageError(f'{path}: GitHub jobs JSON must be a jobs envelope, a list of envelopes, or a list of job objects')
+    raise UsageError(
+        f'{source}: GitHub jobs JSON must be a jobs envelope, a list of envelopes, or a list of job objects'
+    )
 
 
 def _job_slug(name: str) -> str:
@@ -169,14 +171,19 @@ def _lookup_prior_attempt_in_db(
     return (disp_start if disp_start is not None else exec_start), exec_end
 
 
-def ingest_github_jobs(db: DB, path: Path, *, default_repo: str | None = None) -> dict:
+def ingest_github_jobs_data(
+    db: DB,
+    data: object,
+    *,
+    default_repo: str | None = None,
+    source: str = '<memory>',
+) -> dict:
     """Ingest GitHub Actions `?filter=all` Jobs JSON using strictly job-level timestamps.
 
     Flattens all paginated envelopes before grouping by (repo, run_id, job_name), and ignores
     stale `workflow_run.created_at` so reruns never fabricate fake queue waits.
     """
-    data = _load_json(path)
-    envelopes = _extract_job_envelopes(data, path)
+    envelopes = _extract_job_envelopes(data, source)
 
     jobs_processed = 0
     wait_intervals = 0
@@ -203,16 +210,16 @@ def ingest_github_jobs(db: DB, path: Path, *, default_repo: str | None = None) -
             or wf_repo.get('name')
             or _repo_from_url(wf_run.get('html_url'))
         )
-        env_pr = _parse_optional_int(env.get('pr_number'), 'pr_number', path)
+        env_pr = _parse_optional_int(env.get('pr_number'), 'pr_number', source)
         if env_pr is None and isinstance(wf_run.get('pull_requests'), list) and wf_run['pull_requests']:
             first_pr = _as_dict(wf_run['pull_requests'][0])
             if first_pr.get('number') is not None:
-                env_pr = _parse_int(first_pr['number'], 'workflow_run.pull_requests[0].number', path)
-        env_session_id = _parse_optional_int(env.get('session_id'), 'session_id', path)
+                env_pr = _parse_int(first_pr['number'], 'workflow_run.pull_requests[0].number', source)
+        env_session_id = _parse_optional_int(env.get('session_id'), 'session_id', source)
 
         for idx, job in enumerate(env.get('jobs', [])):
             if not isinstance(job, dict):
-                raise UsageError(f'{path}: jobs[{idx}] must be a JSON object')
+                raise UsageError(f'{source}: jobs[{idx}] must be a JSON object')
             run_id_raw = job.get('run_id') if job.get('run_id') is not None else wf_run.get('id')
             run_id = str(run_id_raw if run_id_raw is not None else '0')
             name = str(job.get('name') or job.get('id') or 'job')
@@ -221,29 +228,29 @@ def ingest_github_jobs(db: DB, path: Path, *, default_repo: str | None = None) -
                 default_repo,
             )
             pr_num = (
-                _parse_int(job['pr_number'], f'jobs[{idx}].pr_number', path)
+                _parse_int(job['pr_number'], f'jobs[{idx}].pr_number', source)
                 if job.get('pr_number') is not None
                 else env_pr
             )
             session_id = (
-                _parse_int(job['session_id'], f'jobs[{idx}].session_id', path)
+                _parse_int(job['session_id'], f'jobs[{idx}].session_id', source)
                 if job.get('session_id') is not None
                 else env_session_id
             )
             grouped.setdefault((repo, run_id, name), []).append((job, repo, pr_num, session_id, run_id))
 
-    db.x('BEGIN')
+    db.begin()
     try:
         for (_, _, job_name), items in grouped.items():
             parsed_items = []
             for seq, (job, repo, pr_num, session_id, rid) in enumerate(items):
                 attempt = (
-                    _parse_int(job['run_attempt'], f'job({job_name}).run_attempt', path)
+                    _parse_int(job['run_attempt'], f'job({job_name}).run_attempt', source)
                     if job.get('run_attempt') is not None
                     else (seq + 1)
                 )
                 raw_jid = job.get('id')
-                sort_jid = _parse_int(raw_jid, f'job({job_name}).id', path) if raw_jid is not None else 0
+                sort_jid = _parse_int(raw_jid, f'job({job_name}).id', source) if raw_jid is not None else 0
                 parsed_items.append((
                     attempt, ms(job.get('created_at')) or 0, sort_jid, job, repo, pr_num, session_id, rid
                 ))
@@ -344,7 +351,7 @@ def ingest_github_jobs(db: DB, path: Path, *, default_repo: str | None = None) -
         raise
 
     return {
-        'source': str(path),
+        'source': str(source),
         'jobs_processed': jobs_processed,
         'rerun_count': rerun_count,
         'dispatch_wait_ms': dispatch_wait_total,
@@ -357,19 +364,23 @@ def ingest_github_jobs(db: DB, path: Path, *, default_repo: str | None = None) -
     }
 
 
-def _extract_pr_records(data: object, path: Path) -> list[dict]:
+def ingest_github_jobs(db: DB, path: Path, *, default_repo: str | None = None) -> dict:
+    return ingest_github_jobs_data(db, _load_json(path), default_repo=default_repo, source=str(path))
+
+
+def _extract_pr_records(data: object, source: str | Path) -> list[dict]:
     if isinstance(data, dict):
         for key in ('pull_requests', 'prs'):
             if key in data:
                 if not isinstance(data[key], list) or not all(isinstance(x, dict) for x in data[key]):
-                    raise UsageError(f'{path}: "{key}" must be a list of PR objects')
+                    raise UsageError(f'{source}: "{key}" must be a list of PR objects')
                 return data[key]
         if 'number' in data or 'pr_number' in data:
             return [data]
-        raise UsageError(f'{path}: GitHub PR JSON object must have "number" or a "pull_requests"/"prs" list')
+        raise UsageError(f'{source}: GitHub PR JSON object must have "number" or a "pull_requests"/"prs" list')
     if isinstance(data, list) and all(isinstance(x, dict) for x in data):
         return data
-    raise UsageError(f'{path}: GitHub PR JSON must be a PR object or list of PR objects')
+    raise UsageError(f'{source}: GitHub PR JSON must be a PR object or list of PR objects')
 
 
 def _classify_pr_files(raw_files: object) -> tuple[str, int | None, int | None, int | None]:
@@ -412,22 +423,27 @@ def _classify_pr_files(raw_files: object) -> tuple[str, int | None, int | None, 
     return diff_class, len(paths), (add_sum if has_counts else None), (del_sum if has_counts else None)
 
 
-def ingest_github_prs(db: DB, path: Path, *, default_repo: str | None = None) -> dict:
-    """Ingest GitHub PR JSON (`gh pr list/view --json ...`) into canonical work_item, verdict, and review waits."""
-    data = _load_json(path)
-    prs = _extract_pr_records(data, path)
+def ingest_github_prs_data(
+    db: DB,
+    data: object,
+    *,
+    default_repo: str | None = None,
+    source: str = '<memory>',
+) -> dict:
+    """Ingest GitHub PR JSON (`gh pr list/view --json ...` or GraphQL) into work_item, verdict, and review waits."""
+    prs = _extract_pr_records(data, source)
 
     work_items = 0
     verdicts = 0
     review_waits = 0
 
-    db.x('BEGIN')
+    db.begin()
     try:
         for pr_idx, pr in enumerate(prs):
             raw_num = pr.get('number') if pr.get('number') is not None else pr.get('pr_number')
             if raw_num is None:
-                raise UsageError(f'{path}: prs[{pr_idx}] is missing "number"')
-            pr_number = _parse_int(raw_num, f'prs[{pr_idx}].number', path)
+                raise UsageError(f'{source}: prs[{pr_idx}] is missing "number"')
+            pr_number = _parse_int(raw_num, f'prs[{pr_idx}].number', source)
             base_repo = _as_dict(pr.get('baseRepository'))
             repo = _normalize_repo(
                 pr.get('repo') or pr.get('repository') or base_repo.get('nameWithOwner') or base_repo.get('name')
@@ -437,15 +453,21 @@ def ingest_github_prs(db: DB, path: Path, *, default_repo: str | None = None) ->
 
             diff_class, file_count, f_adds, f_dels = _classify_pr_files(pr.get('files'))
             raw_changed = pr.get('changedFiles') if pr.get('changedFiles') is not None else pr.get('changed_files')
-            files = file_count if file_count is not None else _parse_optional_int(raw_changed, 'changedFiles', path)
+            files = file_count if file_count is not None else _parse_optional_int(raw_changed, 'changedFiles', source)
             additions = (
-                _parse_int(pr['additions'], 'additions', path) if pr.get('additions') is not None else f_adds
+                _parse_int(pr['additions'], 'additions', source) if pr.get('additions') is not None else f_adds
             )
             deletions = (
-                _parse_int(pr['deletions'], 'deletions', path) if pr.get('deletions') is not None else f_dels
+                _parse_int(pr['deletions'], 'deletions', source) if pr.get('deletions') is not None else f_dels
             )
             merged_at = ms(pr.get('mergedAt') or pr.get('merged_at'))
             created_at = ms(pr.get('createdAt') or pr.get('created_at'))
+            ready_at = ms(pr.get('readyForReviewAt') or pr.get('ready_for_review_at'))
+            review_start_ts = (
+                ready_at
+                if (ready_at is not None and (created_at is None or ready_at >= created_at))
+                else created_at
+            )
 
             repo_key = canonical_repo_key(repo)
             db.x(
@@ -470,26 +492,26 @@ def ingest_github_prs(db: DB, path: Path, *, default_repo: str | None = None) ->
                             db.x('INSERT OR IGNORE INTO work_item_file(work_item_id, path) VALUES (?, ?)', (wid, fpath))
             work_items += 1
 
-            session_id = _parse_optional_int(pr.get('session_id'), f'prs[{pr_idx}].session_id', path)
+            session_id = _parse_optional_int(pr.get('session_id'), f'prs[{pr_idx}].session_id', source)
             if session_id is None:
                 session_id = _resolve_session_for_pr(db, repo, pr_number)
 
             reviews = pr.get('reviews')
             if reviews is not None and not isinstance(reviews, list):
-                raise UsageError(f'{path}: prs[{pr_idx}].reviews must be a list')
+                raise UsageError(f'{source}: prs[{pr_idx}].reviews must be a list')
             if isinstance(reviews, list):
                 reviewer_rounds: dict[str, int] = {}
-                prev_ts = created_at
+                prev_ts = review_start_ts
                 for idx, rev in enumerate(reviews):
                     if not isinstance(rev, dict):
-                        raise UsageError(f'{path}: prs[{pr_idx}].reviews[{idx}] must be an object')
+                        raise UsageError(f'{source}: prs[{pr_idx}].reviews[{idx}] must be an object')
                     author = rev.get('author')
                     author_name = author.get('login') if isinstance(author, dict) else author
                     reviewer = str(
                         rev.get('reviewer_model') or rev.get('model') or author_name or f'reviewer-{idx + 1}'
                     )
                     round_num = (
-                        _parse_int(rev['round'], f'prs[{pr_idx}].reviews[{idx}].round', path)
+                        _parse_int(rev['round'], f'prs[{pr_idx}].reviews[{idx}].round', source)
                         if rev.get('round') is not None
                         else (reviewer_rounds.get(reviewer, 0) + 1)
                     )
@@ -526,9 +548,13 @@ def ingest_github_prs(db: DB, path: Path, *, default_repo: str | None = None) ->
         raise
 
     return {
-        'source': str(path),
+        'source': str(source),
         'work_items': work_items,
         'verdicts': verdicts,
         'review_waits': review_waits,
         **dedup,
     }
+
+
+def ingest_github_prs(db: DB, path: Path, *, default_repo: str | None = None) -> dict:
+    return ingest_github_prs_data(db, _load_json(path), default_repo=default_repo, source=str(path))

@@ -29,9 +29,11 @@ The CLI handles only what is tedious and error-prone to re-implement per session
 
 | Command | Purpose |
 |---|---|
-| `jidoka ingest` | Incrementally load Claude Code, Codex, Antigravity, T3 logs + `--git`, `--github-jobs`, `--github-prs` into `~/.jidoka/sessions.db` with canonical SQLite views (`v_canonical_*`) |
-| `jidoka path` | Print `~/.jidoka` home and database paths |
+| `jidoka ingest` | Incrementally load Claude Code, Codex, Antigravity, T3 logs + T3 approval/dispatch waits, auto-discovered local git diffs, and opt-in GitHub PR/CI sync (`--github` / `[telemetry.github].repos`) into `~/.jidoka/sessions.db` with canonical views (`v_canonical_*`) |
+| `jidoka path` | Print `~/.jidoka` home, database paths, and `last_sync` freshness timestamps |
 | `jidoka sql "<query>"` | Run read-only SQL queries against `~/.jidoka/sessions.db` |
+| `jidoka quota` | Probe or read live subscription quota remaining and reset windows (Claude, Codex, Antigravity) into `quota_snapshot` |
+| `jidoka allocate` | Optimize model & cross-vendor reviewer allocation via OR-Tools (`--extra opt`): Mode A batch CP-SAT + Mode B reset-boundary pacing LP |
 | `jidoka config` | Validate and print merged operator config + qualitative contexts (`operator.md`, `context.md`) |
 | `jidoka workspace` / `jidoka init` | Resolve or opt-in (`--in-repo`) the project study workspace |
 | `jidoka install-skills` / `validate-skills` | Install and validate Agent Skills (`~/.agents/skills`, `~/.claude/skills`) |
@@ -44,10 +46,10 @@ Python 3.11+ is required. The core CLI uses only the Python standard library.
 uv pip install -e .
 ```
 
-Optional extras for ad-hoc statistical analysis (`stats`), discrete-event simulation (`sim`), and local development (`dev`):
+Optional extras for ad-hoc statistical analysis (`stats`), discrete-event simulation (`sim`), constraint/LP optimization (`opt`), and local development (`dev`):
 
 ```bash
-uv sync --extra dev --extra stats --extra sim
+uv sync --extra dev --extra stats --extra sim --extra opt
 ```
 
 ### Install the `ie-lab` Skill

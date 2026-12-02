@@ -79,3 +79,84 @@ def test_t3_state_db_comes_from_config(cli, tmp_path):
     cli.write_config(f'[telemetry]\nt3_state_db = "{state}"\n')
     cli.ok('ingest')
     assert query(db, db_query, (AGY_CONV,)) == [('thread-child', 'subagent', CLAUDE_A)]
+
+
+def test_t3_extract_waits_isolates_missing_tables_and_filters_user_input_and_unresolved(cli, tmp_path):
+    """Catches missing T3 wait tables breaking refresh_meta, user_input polluting approval, or NULL resolved_at."""
+    import json
+    import sqlite3
+
+    write_jsonl(claude_path(cli.home, CLAUDE_A), claude_a_records())
+    threads = [{'thread': 'thread-a', 'provider': 'claudeAgent', 'native': CLAUDE_A}]
+    state = write_t3_state(tmp_path / 't3-waits.sqlite', threads)
+
+    # First: state DB has NO wait tables at all -> refresh_meta still links thread cleanly.
+    cli.write_config(f'[telemetry]\nt3_state_db = "{state}"\n')
+    r0 = cli.ok('ingest').json
+    assert r0['t3_waits'] == {'approval_waits': 0, 'dispatch_waits': 0}
+    db = Path(cli.ok('path').json['sessions'])
+    assert query(db, 'SELECT t3_thread_id FROM session WHERE external_id = ?', (CLAUDE_A,)) == [('thread-a',)]
+
+    # Second: add runtime_requests (command + user_input + unresolved) and runs.
+    c = sqlite3.connect(state)
+    c.executescript('''
+        CREATE TABLE orchestration_v2_projection_runtime_requests (
+            runtime_request_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            provider_turn_id TEXT,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            resolved_at TEXT,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_runs (
+            run_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            provider_thread_id TEXT,
+            status TEXT NOT NULL,
+            requested_at TEXT NOT NULL,
+            completed_at TEXT,
+            payload_json TEXT NOT NULL
+        );
+    ''')
+    c.executemany(
+        'INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)',
+        [
+            ('req-cmd', 'thread-a', 'n1', 'command', 'resolved',
+             '2026-11-01T00:00:02Z', '2026-11-01T00:00:07Z', '{}'),
+            ('req-ui', 'thread-a', 'n2', 'user_input', 'resolved',
+             '2026-11-01T00:00:03Z', '2026-11-01T00:00:30Z', '{}'),
+            ('req-open', 'thread-a', 'n3', 'command', 'pending',
+             '2026-11-01T00:00:04Z', None, '{}'),
+        ],
+    )
+    c.execute(
+        'INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, ?, NULL, ?, ?, ?, ?)',
+        (
+            'run-1', 'thread-a', 'claudeAgent', 'completed',
+            '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:09.000Z',
+            json.dumps({'startedAt': '2026-11-01T00:00:00.250Z'}),
+        ),
+    )
+    c.commit()
+    c.close()
+
+    r1 = cli.ok('ingest').json
+    assert r1['t3_waits'] == {'approval_waits': 1, 'dispatch_waits': 1}
+    rows = query(
+        db,
+        '''SELECT w.external_id, w.bucket, w.end_ms - w.start_ms, s.external_id
+           FROM wait_interval w LEFT JOIN session s ON s.id = w.session_id
+           ORDER BY w.external_id''',
+    )
+    assert rows == [
+        ('t3-approval:req-cmd', 'approval', 5000, CLAUDE_A),
+        ('t3-run:run-1', 'dispatch', 250, CLAUDE_A),
+    ]
+    # Idempotent re-run does not duplicate wait rows.
+    cli.ok('ingest')
+    assert query(db, 'SELECT count(*) FROM wait_interval') == [(2,)]

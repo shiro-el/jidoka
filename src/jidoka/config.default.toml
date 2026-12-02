@@ -30,3 +30,12 @@ t3_state_db = ""
 claude = []
 codex = []
 agy = []
+
+[telemetry.git]
+auto = true
+lookback_days = 0
+
+[telemetry.github]
+repos = []
+lookback_days = 30
+overlap_days = 7

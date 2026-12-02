@@ -1,5 +1,7 @@
+import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -296,7 +298,91 @@ def _upsert_work_item(
     return wid
 
 
-def ingest_git(db: DB, repo_path: Path, *, repo_name: str | None = None) -> dict:
+def _resolve_default_ref(repo_path: Path) -> str:
+    r = subprocess.run(
+        ['git', '-C', str(repo_path), 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'],
+        capture_output=True, text=True,
+    )
+    if r.returncode == 0:
+        ref = r.stdout.strip()
+        if ref:
+            v = subprocess.run(
+                ['git', '-C', str(repo_path), 'rev-parse', '--verify', f'{ref}^{{commit}}'],
+                capture_output=True, text=True,
+            )
+            if v.returncode == 0:
+                return ref
+    return 'HEAD'
+
+
+def discover_local_git_repos(db: DB) -> list[Path]:
+    """Return deduplicated canonical local git repository roots referenced by workdirs on disk."""
+    seen_common: set[str] = set()
+    roots: list[Path] = []
+    for (raw_path,) in db.x('SELECT DISTINCT path FROM workdir WHERE path IS NOT NULL ORDER BY path').fetchall():
+        if not raw_path or not os.path.isdir(raw_path):
+            continue
+        try:
+            proc = subprocess.run(
+                ['git', '-C', raw_path, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        common = proc.stdout.strip()
+        if not common or common in seen_common:
+            continue
+        seen_common.add(common)
+        if common.endswith('/.git'):
+            top = os.path.dirname(common)
+        else:
+            top_proc = subprocess.run(
+                ['git', '-C', raw_path, 'rev-parse', '--show-toplevel'],
+                capture_output=True, text=True, timeout=5,
+            )
+            top = top_proc.stdout.strip() if top_proc.returncode == 0 else ''
+        if top and os.path.isdir(top):
+            roots.append(Path(top).resolve())
+    return sorted(set(roots))
+
+
+def _load_escape_baseline(
+    db: DB,
+    repo_key: str,
+) -> tuple[dict[str, tuple[int, int]], dict[int, tuple[int, int]], dict[str, tuple[int, int]]]:
+    by_sha: dict[str, tuple[int, int]] = {}
+    by_pr: dict[int, tuple[int, int]] = {}
+    by_subject: dict[str, tuple[int, int]] = {}
+    for sha, wid, subject, committed_at_ms in db.x(
+        '''SELECT sha, work_item_id, subject, committed_at_ms
+           FROM work_item_commit WHERE repo_key = ?''',
+        (repo_key,),
+    ).fetchall():
+        entry = (int(wid), int(committed_at_ms))
+        by_sha[sha.lower()] = entry
+        if subject:
+            by_subject[subject.strip()] = entry
+    for wid, pr_num, merged_at in db.x(
+        '''SELECT id, pr_number, merged_at
+           FROM work_item
+           WHERE repo_key = ? AND pr_number > 0 AND merged_at IS NOT NULL''',
+        (repo_key,),
+    ).fetchall():
+        by_pr[int(pr_num)] = (int(wid), int(merged_at))
+    return by_sha, by_pr, by_subject
+
+
+def ingest_git(
+    db: DB,
+    repo_path: Path,
+    *,
+    repo_name: str | None = None,
+    incremental: bool = False,
+    ref: str | None = None,
+    lookback_days: int = 0,
+) -> dict:
     repo_path = repo_path.resolve()
     if not repo_path.is_dir():
         raise UsageError(f'--git {repo_path}: not a directory')
@@ -308,18 +394,76 @@ def ingest_git(db: DB, repo_path: Path, *, repo_name: str | None = None) -> dict
     remote = remote_proc.stdout.strip() if remote_proc.returncode == 0 else None
     fallback_name = resolve_repo_name(remote, top)
     repo = repo_name or canonical_repo_slug(remote, fallback_name)
+    repo_key = canonical_repo_key(repo)
 
-    raw_log = _git(repo_path, 'log', '--reverse', '--format=%H%x1f%ct%x1f%s%x1f%b%x1e')
+    target_ref = ref or (_resolve_default_ref(repo_path) if incremental else 'HEAD')
+    head_proc = subprocess.run(
+        ['git', '-C', str(repo_path), 'rev-parse', '--verify', f'{target_ref}^{{commit}}'],
+        capture_output=True, text=True,
+    )
+    if head_proc.returncode != 0:
+        return {
+            'repo': repo,
+            'repo_key': repo_key,
+            'ref': target_ref,
+            'incremental': incremental,
+            'commits_inspected': 0,
+            'work_items': 0,
+            'diff_classes': {'db': 0, 'logic': 0, 'mechanical': 0, 'unknown': 0},
+            'defect_escapes': 0,
+            'merged_duplicates': 0,
+            'upgraded_bare_repos': 0,
+        }
+    target_sha = head_proc.stdout.strip()
+    cursor_key = f'git_cursor:{repo_key}'
+    cursor_sha = db.get_meta(cursor_key)
+    now_ms = int(time.time() * 1000)
+
+    used_incremental = False
+    log_args = ['log', '--reverse', '--format=%H%x1f%ct%x1f%s%x1f%b%x1e']
+    if incremental and cursor_sha:
+        if cursor_sha == target_sha:
+            db.begin()
+            db.set_meta(f'last_sync:git:{repo_key}', str(now_ms))
+            db.x('COMMIT')
+            return {
+                'repo': repo,
+                'repo_key': repo_key,
+                'ref': target_ref,
+                'incremental': True,
+                'up_to_date': True,
+                'commits_inspected': 0,
+                'work_items': 0,
+                'diff_classes': {'db': 0, 'logic': 0, 'mechanical': 0, 'unknown': 0},
+                'defect_escapes': 0,
+                'merged_duplicates': 0,
+                'upgraded_bare_repos': 0,
+            }
+        anc = subprocess.run(
+            ['git', '-C', str(repo_path), 'merge-base', '--is-ancestor', cursor_sha, target_sha],
+            capture_output=True, text=True,
+        )
+        if anc.returncode == 0:
+            log_args.append(f'{cursor_sha}..{target_sha}')
+            used_incremental = True
+        else:
+            log_args.append(target_sha)
+    else:
+        if incremental and lookback_days > 0:
+            has_prior = db.one('SELECT 1 FROM work_item_commit WHERE repo_key = ? LIMIT 1', (repo_key,))
+            if not has_prior:
+                log_args.append(f'--since={lookback_days}.days.ago')
+        log_args.append(target_sha)
+
+    raw_log = _git(repo_path, *log_args)
     entries = [rec for rec in raw_log.split('\x1e') if rec.strip()]
 
-    by_sha: dict[str, tuple[int, int]] = {}
-    by_pr: dict[int, tuple[int, int]] = {}
-    by_subject: dict[str, tuple[int, int]] = {}
+    by_sha, by_pr, by_subject = _load_escape_baseline(db, repo_key) if used_incremental else ({}, {}, {})
     class_counts = {'db': 0, 'logic': 0, 'mechanical': 0, 'unknown': 0}
     work_items = 0
     escapes = 0
 
-    db.x('BEGIN')
+    db.begin()
     try:
         for rec in entries:
             parts = rec.lstrip('\n').split('\x1f')
@@ -338,6 +482,15 @@ def ingest_git(db: DB, repo_path: Path, *, repo_name: str | None = None) -> dict
                 db, repo, item_pr, diff_class,
                 len(diff.files), diff.additions, diff.deletions, committed_at_ms,
                 file_paths=diff.files,
+            )
+            db.x(
+                '''INSERT INTO work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(repo_key, sha) DO UPDATE SET
+                     work_item_id    = excluded.work_item_id,
+                     subject         = excluded.subject,
+                     committed_at_ms = excluded.committed_at_ms''',
+                (repo_key, sha.lower(), wid, subject.strip(), committed_at_ms),
             )
             work_items += 1
             class_counts[diff_class] += 1
@@ -363,6 +516,8 @@ def ingest_git(db: DB, repo_path: Path, *, repo_name: str | None = None) -> dict
                 by_pr[pr_num] = (wid, committed_at_ms)
             by_subject[subject.strip()] = (wid, committed_at_ms)
         dedup = deduplicate_work_items(db.c)
+        db.set_meta(cursor_key, target_sha)
+        db.set_meta(f'last_sync:git:{repo_key}', str(now_ms))
         db.x('COMMIT')
     except BaseException:
         db.x('ROLLBACK')
@@ -370,7 +525,9 @@ def ingest_git(db: DB, repo_path: Path, *, repo_name: str | None = None) -> dict
 
     return {
         'repo': repo,
-        'repo_key': canonical_repo_key(repo),
+        'repo_key': repo_key,
+        'ref': target_ref,
+        'incremental': used_incremental,
         'commits_inspected': len(entries),
         'work_items': work_items,
         'diff_classes': class_counts,

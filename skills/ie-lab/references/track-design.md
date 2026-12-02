@@ -55,3 +55,15 @@ When comparing verification/review gate sequences with calibrated error rates `(
 ## 6. Evidence-First Handoff
 
 When handing off to workers/reviewers, require PRs to present **evidence before diff** to reduce automation bias: acceptance criteria + proving commands, gate outputs (including passing ones), barrier dry-run/rollback proof for touched hazards, and out-of-slice file changes.
+
+## 7. Quota-Aware Model & Reviewer Allocation (OR-Tools `--extra opt`)
+
+When allocating subscription quota pools across models and cross-vendor reviewers (considering remaining weekly `%`, reset deadlines, and active hours via `operator.quiet_hours`), use `jidoka quota` + `jidoka allocate` (`uv sync --extra opt`):
+
+- **Two complementary modes:**
+  - **Mode A (`batch`, CP-SAT):** Assigns a concrete set of tasks to `(impl_model, review_models)` under hard cross-vendor, distinct-reviewer, multi-pool weekly cap (e.g., shared `claude:all` + scoped `claude:fable`), 5-hour exhaustion, and per-vendor CONWIP constraints. On `INFEASIBLE`, report `infeasible_assumptions` (unsat core) directly rather than silently relaxing constraints.
+  - **Mode B (`pacing`, GLOP LP):** Partitions `[now, horizon_end]` across exact vendor reset timestamps so pools resetting sooner are spent before spoilage while scarce far-from-reset pools are conserved. Emits per-segment routing shares, target daily burn rates, projected spoilage, and **shadow/bid prices** per pool.
+- **Guardrails:**
+  - Never collapse physical dimensions into USD weights; compare `quality_first` vs `balanced_pacing` Pareto profiles (`--quality-slack`) instead.
+  - Supply burn rates (`pool_burn`) from `config.toml` `[quota.*]`, `jidoka quota --calibrate` (checking `stale_warning`), or G3-approved `assumptions.md`—never invent hidden numbers.
+  - Pair static allocation with `Validate` track's **SimPy CRN** (`Optimize → Simulate`) when stochastic stragglers or rework risk matter.

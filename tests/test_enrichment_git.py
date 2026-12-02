@@ -190,3 +190,72 @@ def test_deduplicate_work_items_merges_bare_and_qualified_prs_without_fk_conflic
     # Idempotent on re-run.
     assert deduplicate_work_items(c)['merged_duplicates'] == 0
     c.close()
+
+
+def test_incremental_git_preserves_historical_escape_targets_and_dedupes_worktrees(cli, tmp_path):
+    """Catches incremental git missing pre-cursor escape targets, rescanning worktrees twice, or ignoring --no-git."""
+    from support.telemetry import CLAUDE_A, T0, claude_path, claude_prompt, claude_reply, write_jsonl
+
+    repo = tmp_path / 'inc-app'
+    repo.mkdir()
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.email', 'dev@example.invalid')
+    git(repo, 'config', 'user.name', 'dev')
+
+    (repo / 'app.py').write_text('def calc(x):\n    return x + 1\n')
+    sha1 = _commit(repo, 'feat: initial calc (#10)', BASE_TS)
+
+    # Create a second git worktree pointing to the same repo.
+    wt = tmp_path / 'inc-app-wt'
+    git(repo, 'worktree', 'add', '-q', '-b', 'wt-branch', str(wt))
+
+    # Write sessions pointing to both main repo and worktree.
+    p_main = claude_prompt('u1', None, 'p1', T0, 'main work')
+    p_main['cwd'] = str(repo)
+    p_wt = claude_prompt('u2', None, 'p2', T0 + 2000, 'wt work')
+    p_wt['cwd'] = str(wt)
+    write_jsonl(claude_path(cli.home, CLAUDE_A), [
+        {**p_main, 'sessionId': CLAUDE_A},
+        {**claude_reply('a1', 'u1', 'm1', T0 + 1000, [{'type': 'text', 'text': 'ok'}],
+                        {'input_tokens': 1, 'output_tokens': 1}), 'sessionId': CLAUDE_A},
+    ])
+    other_sid = 'aaaaaaaa-0000-4000-8000-000000000099'
+    write_jsonl(claude_path(cli.home, other_sid), [
+        {**p_wt, 'sessionId': other_sid},
+        {**claude_reply('a2', 'u2', 'm2', T0 + 3000, [{'type': 'text', 'text': 'ok'}],
+                        {'input_tokens': 1, 'output_tokens': 1}), 'sessionId': other_sid},
+    ])
+
+    # --no-git skips auto-git completely.
+    r_nogit = cli.ok('ingest', '--no-git').json
+    assert 'enrichment' not in r_nogit
+
+    # Default ingest discovers the repo once (deduping worktree) and ingests commit 1.
+    r1 = cli.ok('ingest').json
+    git_res1 = r1['enrichment']['git']
+    assert len(git_res1) == 1
+    assert git_res1[0]['commits_inspected'] == 1
+
+    # Add a hotfix referencing pre-cursor commit sha1, then run incremental ingest.
+    (repo / 'app.py').write_text('def calc(x):\n    return max(0, x + 1)\n')
+    _commit(repo, f'hotfix: fix regression introduced in {sha1[:8]} (#11)', BASE_TS + 3600)
+
+    r2 = cli.ok('ingest').json
+    git_res2 = r2['enrichment']['git']
+    assert len(git_res2) == 1
+    assert git_res2[0]['incremental'] is True
+    assert git_res2[0]['commits_inspected'] == 1
+    assert git_res2[0]['defect_escapes'] == 1
+
+    db = Path(cli.ok('path').json['sessions'])
+    escapes = query(
+        db,
+        '''SELECT w.pr_number, e.discovery_delay_ms
+           FROM defect_escape e JOIN work_item w ON w.id = e.work_item_id''',
+    )
+    assert escapes == [(10, 3_600_000)]
+
+    # Re-running with no new commits is an O(1) up-to-date short-circuit.
+    r3 = cli.ok('ingest').json
+    assert r3['enrichment']['git'][0]['up_to_date'] is True
+    assert r3['enrichment']['git'][0]['commits_inspected'] == 0

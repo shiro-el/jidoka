@@ -79,7 +79,8 @@ def deduplicate_work_items(conn) -> dict[str, int]:
             'SELECT diff_class, files, additions, deletions, merged_at FROM work_item WHERE id = ?', (dup_id,)
         ).fetchone()
         surv_row = conn.execute(
-            'SELECT diff_class, files, additions, deletions, merged_at FROM work_item WHERE id = ?', (surv_id,)
+            'SELECT diff_class, files, additions, deletions, merged_at, repo_key FROM work_item WHERE id = ?',
+            (surv_id,),
         ).fetchone()
         if dup_row is None or surv_row is None:
             continue
@@ -89,6 +90,7 @@ def deduplicate_work_items(conn) -> dict[str, int]:
         new_adds = surv_row[2] if surv_row[2] is not None else dup_row[2]
         new_dels = surv_row[3] if surv_row[3] is not None else dup_row[3]
         new_merged = surv_row[4] if surv_row[4] is not None else dup_row[4]
+        surv_repo_key = surv_row[5]
         conn.execute(
             '''UPDATE work_item
                SET diff_class = ?, files = ?, additions = ?, deletions = ?, merged_at = ?
@@ -120,6 +122,20 @@ def deduplicate_work_items(conn) -> dict[str, int]:
                 (surv_id, dup_id),
             )
             conn.execute('DELETE FROM work_item_file WHERE work_item_id = ?', (dup_id,))
+        has_wic = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_commit'"
+        ).fetchone()
+        if has_wic:
+            if surv_repo_key:
+                conn.execute(
+                    '''INSERT OR IGNORE INTO work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)
+                       SELECT ?, sha, ?, subject, committed_at_ms
+                       FROM work_item_commit WHERE work_item_id = ?''',
+                    (surv_repo_key, surv_id, dup_id),
+                )
+                conn.execute('DELETE FROM work_item_commit WHERE work_item_id = ?', (dup_id,))
+            else:
+                conn.execute('UPDATE work_item_commit SET work_item_id = ? WHERE work_item_id = ?', (surv_id, dup_id))
         conn.execute('DELETE FROM work_item WHERE id = ?', (dup_id,))
         merged += 1
 

@@ -72,8 +72,8 @@ def split_statements(script: str) -> list[str]:
 
 class DB:
     def __init__(self, path, raw_path):
-        self.c = sqlite3.connect(path, isolation_level=None)
-        for p in ('journal_mode=WAL', 'synchronous=NORMAL', 'foreign_keys=OFF',
+        self.c = sqlite3.connect(path, isolation_level=None, timeout=10.0)
+        for p in ('busy_timeout=10000', 'journal_mode=WAL', 'synchronous=NORMAL', 'foreign_keys=OFF',
                   'temp_store=MEMORY', 'cache_size=-200000'):
             self.c.execute('PRAGMA ' + p)
         self.c.execute('ATTACH DATABASE ? AS raw', (raw_path,))
@@ -82,6 +82,15 @@ class DB:
         self.dims = {}
         self.blobs = {}
         self.sql = {}
+
+    def begin(self):
+        return self.c.execute('BEGIN IMMEDIATE')
+
+    def get_meta(self, key: str) -> str | None:
+        return self.one('SELECT value FROM meta WHERE key = ?', (key,))
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.x('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', (key, value))
 
     def x(self, sql, args=()):
         try:
