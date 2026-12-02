@@ -5,7 +5,9 @@ from jidoka.opt import (
     BatchTask,
     ModelSpec,
     QuotaPool,
+    ResetEvent,
     WorkloadDemand,
+    apply_reset_events,
     calibrate_burn_from_db,
     solve_batch_allocation,
     solve_weekly_pacing,
@@ -367,3 +369,101 @@ def test_calibrate_burn_flags_stale_last_sync_logs(tmp_path):
         assert 'stale' in entry['reason']
     finally:
         db.c.close()
+
+
+def test_announced_reset_event_splits_cycles_and_shifts_burn_before_early_reset(cli, tmp_path):
+    """Catches extra reset events failing to split LP cycles, refresh Mode A urgency, or reject typos."""
+    now = ms('2026-12-02T18:00:00Z')
+    assert now is not None
+    models = _sample_models()
+
+    # Without extra reset: Codex resets in 6d (144h), Agy in 5d (120h), Claude in 2d (48h).
+    base_pools = {
+        'claude:all': QuotaPool(
+            'claude:all', 'claude', 'all', 50.0, now + 48 * 3_600_000, 48.0, 168.0, protection_pct=5.0,
+        ),
+        'claude:fable': QuotaPool(
+            'claude:fable', 'claude', 'fable', 30.0, now + 48 * 3_600_000, 48.0, 168.0, protection_pct=0.0,
+        ),
+        'agy:gemini': QuotaPool(
+            'agy:gemini', 'agy', 'gemini', 95.0, now + 120 * 3_600_000, 120.0, 168.0, protection_pct=5.0,
+        ),
+        'codex:all': QuotaPool(
+            'codex:all', 'codex', 'all', 90.0, now + 144 * 3_600_000, 144.0, 168.0, protection_pct=5.0,
+        ),
+    }
+
+    # Announced bonus reset for Codex in 12h (2026-12-03T06:00:00Z)!
+    promo_ms = now + 12 * 3_600_000
+    ev_pools, ignored = apply_reset_events(
+        base_pools, [ResetEvent(target='codex', at_ms=promo_ms, reason='announced bonus reset')], now,
+    )
+    assert ignored == []
+    assert ev_pools['codex:all'].effective_hours_left == 12.0
+
+    # Mode A: balanced_pacing must shift routine work to Codex once its reset moves from 144h -> 12h.
+    tasks = [
+        BatchTask(f'R-{i}', impl_role='routine_impl', review_role='routine_rev', review_seats=1)
+        for i in range(4)
+    ]
+    before_a = solve_batch_allocation(tasks, models, base_pools, quality_slack_ratio=1.0)
+    after_a = solve_batch_allocation(tasks, models, ev_pools, quality_slack_ratio=1.0)
+    burn_before = before_a['profiles']['balanced_pacing']['pool_usage']['codex:all']['allocated_burn_pct']
+    burn_after = after_a['profiles']['balanced_pacing']['pool_usage']['codex:all']['allocated_burn_pct']
+    assert burn_after > burn_before
+
+    # Mode B: Codex splits into 2 resetting cycles: Cycle 0 [0..12h] (85% usable) + Cycle 1 [12h..144h] (95%).
+    workloads = [
+        WorkloadDemand(
+            'routine', impl_role='routine_impl', tasks_per_active_day=12.0,
+            review_role='routine_rev', review_seats=1,
+        ),
+    ]
+    pacing = solve_weekly_pacing(workloads, models, ev_pools, now_ms=now, quality_slack_ratio=0.5)
+    assert pacing['status'] == 'OPTIMAL'
+    bp = pacing['profiles']['balanced_pacing']
+    assert bp['segments'][0]['pools_resetting_at_end'] == ['codex:all']
+    codex_cycles = bp['pools']['codex:all']['cycles']
+    assert len(codex_cycles) == 2
+    assert codex_cycles[0]['ends_at_reset'] is True
+    assert codex_cycles[0]['usable_cap_pct'] == 85.0
+    assert codex_cycles[1]['ends_at_reset'] is True
+    assert codex_cycles[1]['usable_cap_pct'] == 95.0
+
+    # CLI `--reset-event` accepts source target and rejects unknown target with exit 2.
+    plan_path = tmp_path / 'ev-plan.json'
+    plan_path.write_text(json.dumps({
+        'pools': [
+            {'pool_id': 'claude:all', 'source': 'claude', 'remaining_pct': 50.0, 'hours_until_reset': 48},
+            {'pool_id': 'claude:fable', 'source': 'claude', 'remaining_pct': 30.0, 'hours_until_reset': 48},
+            {'pool_id': 'codex:all', 'source': 'codex', 'remaining_pct': 90.0, 'hours_until_reset': 144},
+            {'pool_id': 'agy:gemini', 'source': 'agy', 'remaining_pct': 95.0, 'hours_until_reset': 120},
+        ],
+        'models': [
+            {
+                'id': m.id, 'vendor': m.vendor, 'tier': m.tier,
+                'eligible_roles': sorted(m.eligible_roles),
+                'role_penalty': m.role_penalty,
+                'pool_burn': m.pool_burn,
+            }
+            for m in models
+        ],
+        'workloads': [
+            {
+                'id': 'routine', 'impl_role': 'routine_impl', 'tasks_per_active_day': 10.0,
+                'review_role': 'routine_rev', 'review_seats': 1,
+            },
+        ],
+    }))
+    ok = cli.ok(
+        'allocate', '--plan', plan_path, '--now', '2026-12-02T18:00:00Z',
+        '--reset-event', 'codex=2026-12-03T06:00:00Z',
+    ).json
+    assert len(ok['applied_reset_events']) == 1
+    assert ok['pacing']['profiles']['quality_first']['pools']['codex:all']['resets_at'] == '2026-12-03T06:00:00Z'
+
+    bad = cli.run(
+        'allocate', '--plan', plan_path, '--now', '2026-12-02T18:00:00Z',
+        '--reset-event', 'no_such_vendor=2026-12-03T06:00:00Z',
+    )
+    assert bad.code == 2

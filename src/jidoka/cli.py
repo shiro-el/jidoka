@@ -357,9 +357,12 @@ def cmd_quota(args: argparse.Namespace) -> dict:
 
 def cmd_allocate(args: argparse.Namespace) -> dict:
     from jidoka.opt import (
+        apply_reset_events,
         load_plan_file,
         parse_models_from_plan,
         parse_pools_from_plan,
+        parse_reset_event_spec,
+        parse_reset_events_from_plan,
         parse_tasks_from_plan,
         parse_workloads_from_plan,
         pools_from_quota_windows,
@@ -429,6 +432,13 @@ def cmd_allocate(args: argparse.Namespace) -> dict:
         pools = parse_pools_from_plan(plan['pools'], now_ms, timezone=tz, quiet_hours=quiet)
         quota_source = 'plan'
 
+    reset_events = parse_reset_events_from_plan(plan.get('reset_events'))
+    for spec in args.reset_event or []:
+        reset_events.append(parse_reset_event_spec(spec))
+    pools, ignored_past_resets = apply_reset_events(
+        pools, reset_events, now_ms, timezone=tz, quiet_hours=quiet,
+    )
+
     has_tasks = bool(plan.get('tasks'))
     has_workloads = bool(plan.get('workloads'))
     mode = args.mode
@@ -452,6 +462,16 @@ def cmd_allocate(args: argparse.Namespace) -> dict:
         'quota_source': quota_source,
         'quota_errors': quota_errors,
         'pool_count': len(pools),
+        'applied_reset_events': [
+            {
+                'target': ev.target,
+                'at_ms': ev.at_ms,
+                'refill_pct': ev.refill_pct,
+                'reason': ev.reason,
+            }
+            for ev in reset_events if ev.at_ms > now_ms
+        ],
+        'ignored_past_reset_events': ignored_past_resets,
     }
     if mode in ('batch', 'both'):
         tasks = parse_tasks_from_plan(plan.get('tasks'))
@@ -566,6 +586,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--source', action='append', default=[], choices=QUOTA_SOURCES,
                    help='restrict live/cached quota sources (repeatable)')
     p.add_argument('--timeout', type=float, default=15.0, help='per-provider live probe timeout in seconds')
+    p.add_argument(
+        '--reset-event', action='append', default=[], metavar='TARGET=ISO',
+        help='announced extra reset event (e.g. codex=2026-12-03T15:00:00+09:00; repeatable)',
+    )
     p.add_argument(
         '--quality-slack', type=float,
         help='override Pareto quality slack ratio for balanced_pacing profile',

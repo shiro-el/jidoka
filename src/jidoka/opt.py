@@ -40,6 +40,14 @@ def _iso_from_ms(ts_ms: int | None) -> str | None:
 
 
 @dataclass(frozen=True)
+class ResetEvent:
+    target: str
+    at_ms: int
+    refill_pct: float = 100.0
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class QuotaPool:
     pool_id: str
     source: str
@@ -51,10 +59,20 @@ class QuotaPool:
     protection_pct: float = 0.0
     five_hour_remaining_pct: float | None = None
     max_concurrency: int | None = None
+    extra_resets: tuple[tuple[int, float], ...] = ()
 
     @property
     def usable_pct(self) -> float:
         return max(0.0, self.remaining_pct - self.protection_pct)
+
+    def future_resets(self, now_ms: int) -> list[tuple[int, float]]:
+        by_ts: dict[int, float] = {}
+        if self.resets_at_ms is not None and self.resets_at_ms > now_ms:
+            by_ts[self.resets_at_ms] = 100.0
+        for at_ms, refill in self.extra_resets:
+            if at_ms > now_ms:
+                by_ts[at_ms] = max(by_ts.get(at_ms, 0.0), float(refill))
+        return sorted(by_ts.items(), key=lambda kv: kv[0])
 
 
 @dataclass(frozen=True)
@@ -158,6 +176,76 @@ def pools_from_quota_windows(
             max_concurrency=conc.get(w.source),
         )
     return pools
+
+
+def apply_reset_events(
+    pools: dict[str, QuotaPool],
+    events: list[ResetEvent],
+    now_ms: int,
+    *,
+    timezone: str | None = None,
+    quiet_hours: list[str] | tuple[str, ...] = (),
+) -> tuple[dict[str, QuotaPool], list[dict[str, Any]]]:
+    """Attach announced/extra reset events to matching pools (by pool_id or source) and refresh time-to-reset."""
+    if not events:
+        return dict(pools), []
+
+    extra_by_pool: dict[str, list[tuple[int, float]]] = {pid: list(p.extra_resets) for pid, p in pools.items()}
+    ignored_past: list[dict[str, Any]] = []
+
+    for ev in events:
+        matched = [pid for pid, p in pools.items() if pid == ev.target or p.source == ev.target]
+        if not matched:
+            known = sorted(set(pools) | {p.source for p in pools.values()})
+            raise UsageError(
+                f'reset event target {ev.target!r} matched no pool (known targets: {", ".join(known)})'
+            )
+        if ev.at_ms <= now_ms:
+            ignored_past.append({
+                'target': ev.target,
+                'at': _iso_from_ms(ev.at_ms),
+                'reason': ev.reason,
+                'status': 'ignored_past',
+            })
+            continue
+        for pid in matched:
+            extra_by_pool[pid].append((ev.at_ms, ev.refill_pct))
+
+    updated: dict[str, QuotaPool] = {}
+    for pid, p in pools.items():
+        extras = tuple(sorted(set(extra_by_pool[pid])))
+        candidate = QuotaPool(
+            pool_id=p.pool_id,
+            source=p.source,
+            scope=p.scope,
+            remaining_pct=p.remaining_pct,
+            resets_at_ms=p.resets_at_ms,
+            effective_hours_left=p.effective_hours_left,
+            cycle_effective_hours=p.cycle_effective_hours,
+            protection_pct=p.protection_pct,
+            five_hour_remaining_pct=p.five_hour_remaining_pct,
+            max_concurrency=p.max_concurrency,
+            extra_resets=extras,
+        )
+        future = candidate.future_resets(now_ms)
+        if future:
+            eff_left = effective_hours_between(now_ms, future[0][0], timezone=timezone, quiet_hours=quiet_hours)
+        else:
+            eff_left = p.effective_hours_left
+        updated[pid] = QuotaPool(
+            pool_id=candidate.pool_id,
+            source=candidate.source,
+            scope=candidate.scope,
+            remaining_pct=candidate.remaining_pct,
+            resets_at_ms=candidate.resets_at_ms,
+            effective_hours_left=eff_left,
+            cycle_effective_hours=candidate.cycle_effective_hours,
+            protection_pct=candidate.protection_pct,
+            five_hour_remaining_pct=candidate.five_hour_remaining_pct,
+            max_concurrency=candidate.max_concurrency,
+            extra_resets=candidate.extra_resets,
+        )
+    return updated, ignored_past
 
 
 def _pool_scarcity_weight(pool: QuotaPool) -> int:
@@ -490,7 +578,7 @@ def _build_reset_segments(
     quiet_hours: list[str] | tuple[str, ...],
 ) -> tuple[list[dict[str, Any]], int]:
     future_resets = sorted({
-        p.resets_at_ms for p in pools.values() if p.resets_at_ms is not None and p.resets_at_ms > now_ms
+        t for p in pools.values() for t, _ in p.future_resets(now_ms)
     })
     if horizon_hours is not None:
         if horizon_hours <= 0:
@@ -506,7 +594,10 @@ def _build_reset_segments(
     for i in range(len(cuts) - 1):
         s_ms, e_ms = cuts[i], cuts[i + 1]
         eff_h = effective_hours_between(s_ms, e_ms, timezone=timezone, quiet_hours=quiet_hours)
-        resetting = sorted(pid for pid, p in pools.items() if p.resets_at_ms == e_ms)
+        resetting = sorted(
+            pid for pid, p in pools.items()
+            if any(t == e_ms for t, _ in p.future_resets(now_ms))
+        )
         segments.append({
             'index': i,
             'start_ms': s_ms,
@@ -578,18 +669,11 @@ def _solve_pacing_lp(
                         if rv:
                             solver.Add(sum(iv) + sum(rv) <= demand)
 
-    pool_cycle_constraints: dict[tuple[str, str], tuple[Any, float, list[int], bool]] = {}
-    spoilage_vars: dict[str, Any] = {}
-    pool_cycle_burn_exprs: dict[tuple[str, str], Any] = {}
+    pool_cycles: dict[str, list[dict[str, Any]]] = {}
+    spoilage_vars: dict[tuple[str, int], Any] = {}
 
     for pid, pool in sorted(pools.items()):
-        pre_segs: list[int] = []
-        post_segs: list[int] = []
-        for seg in segments:
-            if pool.resets_at_ms is None or seg['end_ms'] <= pool.resets_at_ms:
-                pre_segs.append(seg['index'])
-            else:
-                post_segs.append(seg['index'])
+        resets_in_h = [(t, refill) for t, refill in pool.future_resets(now_ms) if now_ms < t <= horizon_end_ms]
 
         def _burn_expr(seg_indices: list[int], pool_id: str):
             terms = []
@@ -607,32 +691,51 @@ def _solve_pacing_lp(
                                 terms.append(c * f_rev[(k, wi, m.id)])
             return solver.Sum(terms) if terms else 0.0
 
-        resets_in_horizon = pool.resets_at_ms is not None and now_ms < pool.resets_at_ms <= horizon_end_ms
-        if pre_segs:
-            pre_eff = sum(segments[k]['effective_hours'] for k in pre_segs)
-            if resets_in_horizon:
-                pre_cap = pool.usable_pct
-            else:
-                denom = max(pool.effective_hours_left, pre_eff, 1e-6)
-                pre_cap = pool.usable_pct * min(1.0, pre_eff / denom)
-            burn_pre = _burn_expr(pre_segs, pid)
-            if resets_in_horizon:
-                sp = solver.NumVar(0.0, inf, f'spoil:{pid}')
-                ct = solver.Add(burn_pre + sp == pre_cap, f'cap:{pid}:pre_reset')
-                spoilage_vars[pid] = sp
-            else:
-                ct = solver.Add(burn_pre <= pre_cap, f'cap:{pid}:pre_reset')
-            pool_cycle_constraints[(pid, 'pre_reset')] = (ct, pre_cap, pre_segs, resets_in_horizon)
-            pool_cycle_burn_exprs[(pid, 'pre_reset')] = burn_pre
+        cycle_buckets: list[list[int]] = [[] for _ in range(len(resets_in_h) + 1)]
+        for seg in segments:
+            ci = 0
+            while ci < len(resets_in_h) and seg['end_ms'] > resets_in_h[ci][0]:
+                ci += 1
+            cycle_buckets[ci].append(seg['index'])
 
-        if post_segs and pool.resets_at_ms is not None:
-            post_eff = sum(segments[k]['effective_hours'] for k in post_segs)
-            fresh_usable = max(0.0, 100.0 - pool.protection_pct)
-            post_cap = fresh_usable * min(1.0, post_eff / max(pool.cycle_effective_hours, 1e-6))
-            burn_post = _burn_expr(post_segs, pid)
-            ct_post = solver.Add(burn_post <= post_cap, f'cap:{pid}:post_reset')
-            pool_cycle_constraints[(pid, 'post_reset')] = (ct_post, post_cap, post_segs, False)
-            pool_cycle_burn_exprs[(pid, 'post_reset')] = burn_post
+        built: list[dict[str, Any]] = []
+        for ci, seg_indices in enumerate(cycle_buckets):
+            if not seg_indices:
+                continue
+            cycle_eff = sum(segments[k]['effective_hours'] for k in seg_indices)
+            ends_at_reset = ci < len(resets_in_h)
+            if ci == 0:
+                if ends_at_reset:
+                    cap = pool.usable_pct
+                else:
+                    denom = max(pool.effective_hours_left, cycle_eff, 1e-6)
+                    cap = pool.usable_pct * min(1.0, cycle_eff / denom)
+            else:
+                start_refill = resets_in_h[ci - 1][1]
+                fresh_usable = max(0.0, start_refill - pool.protection_pct)
+                if ends_at_reset:
+                    cap = fresh_usable
+                else:
+                    cap = fresh_usable * min(1.0, cycle_eff / max(pool.cycle_effective_hours, 1e-6))
+
+            burn = _burn_expr(seg_indices, pid)
+            if ends_at_reset:
+                sp = solver.NumVar(0.0, inf, f'spoil:{pid}:c{ci}')
+                ct = solver.Add(burn + sp == cap, f'cap:{pid}:c{ci}')
+                spoilage_vars[(pid, ci)] = sp
+            else:
+                ct = solver.Add(burn <= cap, f'cap:{pid}:c{ci}')
+            built.append({
+                'cycle_index': ci,
+                'seg_indices': seg_indices,
+                'constraint': ct,
+                'burn_expr': burn,
+                'cap': cap,
+                'eff_hours': cycle_eff,
+                'ends_at_reset': ends_at_reset,
+                'end_reset_ms': resets_in_h[ci][0] if ends_at_reset else None,
+            })
+        pool_cycles[pid] = built
 
     quality_terms = []
     for seg in segments:
@@ -727,39 +830,64 @@ def _solve_pacing_lp(
 
     pool_summary: dict[str, dict[str, Any]] = {}
     for pid, pool in sorted(pools.items()):
-        pre = pool_cycle_constraints.get((pid, 'pre_reset'))
-        post = pool_cycle_constraints.get((pid, 'post_reset'))
-        pre_used = _eval(pool_cycle_burn_exprs[(pid, 'pre_reset')]) if pre else 0.0
-        pre_cap = pre[1] if pre else 0.0
-        pre_eff_h = sum(segments[k]['effective_hours'] for k in pre[2]) if pre else 0.0
-        resets_in_h = pre[3] if pre else False
-        dual_pre = max(0.0, -float(pre[0].dual_value())) if pre else 0.0
-        spoil = float(spoilage_vars[pid].solution_value()) if pid in spoilage_vars else None
+        cycles_built = pool_cycles.get(pid, [])
+        cycle_reports: list[dict[str, Any]] = []
+        for entry in cycles_built:
+            ci = entry['cycle_index']
+            used = _eval(entry['burn_expr'])
+            cap = entry['cap']
+            eff_h = entry['eff_hours']
+            dual = max(0.0, -float(entry['constraint'].dual_value()))
+            sp_var = spoilage_vars.get((pid, ci))
+            sp_val = float(sp_var.solution_value()) if sp_var is not None else None
+            seg_ids = entry['seg_indices']
+            cycle_reports.append({
+                'cycle_index': ci,
+                'start': segments[seg_ids[0]]['start'],
+                'end': segments[seg_ids[-1]]['end'],
+                'effective_hours': round(eff_h, 3),
+                'ends_at_reset': entry['ends_at_reset'],
+                'usable_cap_pct': round(cap, 4),
+                'projected_used_pct': round(used, 4),
+                'projected_spoilage_pct': round(sp_val, 4) if sp_val is not None else None,
+                'shadow_price_per_pct': round(dual, 5),
+                'binding': dual > 1e-6 or (cap > 0 and used >= cap - 1e-4),
+            })
 
-        post_info = None
-        if post:
-            post_used = _eval(pool_cycle_burn_exprs[(pid, 'post_reset')])
-            post_info = {
-                'prorated_usable_cap_pct': round(post[1], 4),
-                'projected_used_pct': round(post_used, 4),
-                'shadow_price': round(max(0.0, -float(post[0].dual_value())), 5),
-            }
-
+        c0 = cycle_reports[0] if cycle_reports else None
+        c1 = cycle_reports[1] if len(cycle_reports) > 1 else None
+        pre_eff_h = c0['effective_hours'] if c0 else 0.0
+        pre_used = c0['projected_used_pct'] if c0 else 0.0
         target_per_eff_h = (pre_used / pre_eff_h) if pre_eff_h > 0 else 0.0
+        future = pool.future_resets(now_ms)
+
+        post_info = (
+            {
+                'prorated_usable_cap_pct': c1['usable_cap_pct'],
+                'projected_used_pct': c1['projected_used_pct'],
+                'shadow_price': c1['shadow_price_per_pct'],
+            }
+            if c1 else None
+        )
         pool_summary[pid] = {
             'current_remaining_pct': round(pool.remaining_pct, 4),
             'protection_pct': round(pool.protection_pct, 4),
-            'resets_at': _iso_from_ms(pool.resets_at_ms),
-            'resets_within_horizon': resets_in_h,
-            'pre_reset_effective_hours': round(pre_eff_h, 3),
-            'pre_reset_usable_cap_pct': round(pre_cap, 4),
-            'projected_pre_reset_used_pct': round(pre_used, 4),
-            'projected_spoilage_pct': round(spoil, 4) if spoil is not None else None,
+            'resets_at': _iso_from_ms(future[0][0]) if future else None,
+            'regular_resets_at': _iso_from_ms(pool.resets_at_ms),
+            'extra_resets': [
+                {'at': _iso_from_ms(t), 'refill_pct': r} for t, r in pool.extra_resets if t > now_ms
+            ],
+            'resets_within_horizon': bool(c0 and c0['ends_at_reset']),
+            'pre_reset_effective_hours': pre_eff_h,
+            'pre_reset_usable_cap_pct': c0['usable_cap_pct'] if c0 else 0.0,
+            'projected_pre_reset_used_pct': pre_used,
+            'projected_spoilage_pct': c0['projected_spoilage_pct'] if c0 else None,
             'target_burn_pct_per_eff_hour': round(target_per_eff_h, 4),
             'target_burn_pct_per_active_day': round(target_per_eff_h * eff_hours_per_day, 3),
-            'shadow_price_per_pct': round(dual_pre, 5),
-            'binding': dual_pre > 1e-6 or (pre_cap > 0 and pre_used >= pre_cap - 1e-4),
+            'shadow_price_per_pct': c0['shadow_price_per_pct'] if c0 else 0.0,
+            'binding': c0['binding'] if c0 else False,
             'post_reset': post_info,
+            'cycles': cycle_reports,
         }
 
     return {
@@ -1113,3 +1241,58 @@ def parse_pools_from_plan(
             max_concurrency=int(entry['max_concurrency']) if entry.get('max_concurrency') is not None else None,
         )
     return pools
+
+
+def parse_reset_event_spec(spec: str) -> ResetEvent:
+    """Parse CLI `--reset-event TARGET=ISO[@REFILL_PCT]` (e.g. `codex=2026-12-03T15:00:00+09:00`)."""
+    target, sep, rhs = spec.partition('=')
+    target = target.strip()
+    rhs = rhs.strip()
+    if not sep or not target or not rhs:
+        raise UsageError(
+            f'--reset-event {spec!r}: expected TARGET=ISO_TIMESTAMP[@REFILL_PCT] '
+            '(e.g. codex=2026-12-03T15:00:00+09:00)'
+        )
+    ts_part, at_sep, refill_part = rhs.partition('@')
+    at_ms = ms(ts_part.strip())
+    if at_ms is None:
+        raise UsageError(f'--reset-event {spec!r}: invalid ISO timestamp {ts_part.strip()!r}')
+    refill = 100.0
+    if at_sep:
+        try:
+            refill = float(refill_part.strip())
+        except ValueError as e:
+            raise UsageError(f'--reset-event {spec!r}: invalid refill_pct {refill_part.strip()!r}') from e
+        if not math.isfinite(refill) or refill <= 0 or refill > 100:
+            raise UsageError(f'--reset-event {spec!r}: refill_pct must be in (0, 100]')
+    return ResetEvent(target=target, at_ms=at_ms, refill_pct=refill)
+
+
+def parse_reset_events_from_plan(raw_events: object) -> list[ResetEvent]:
+    if not raw_events:
+        return []
+    if not isinstance(raw_events, list):
+        raise UsageError('plan.reset_events must be a list')
+    out: list[ResetEvent] = []
+    for i, entry in enumerate(raw_events):
+        if not isinstance(entry, dict):
+            raise UsageError(f'plan.reset_events[{i}] must be an object')
+        target = entry.get('target') or entry.get('pool_id') or entry.get('source')
+        if not isinstance(target, str) or not target.strip():
+            raise UsageError(f'plan.reset_events[{i}] requires non-empty target (pool_id or source)')
+        at_raw = entry.get('at') if entry.get('at') is not None else entry.get('at_ms')
+        at_ms: int | None
+        if isinstance(at_raw, (int, float)) and not isinstance(at_raw, bool):
+            at_ms = int(at_raw)
+        elif isinstance(at_raw, str):
+            at_ms = ms(at_raw.strip())
+        else:
+            at_ms = None
+        if at_ms is None:
+            raise UsageError(f'plan.reset_events[{i}].at must be a valid ISO timestamp or epoch ms')
+        refill = float(entry.get('refill_pct', 100.0))
+        if not math.isfinite(refill) or refill <= 0 or refill > 100:
+            raise UsageError(f'plan.reset_events[{i}].refill_pct must be in (0, 100]')
+        reason = str(entry['reason']) if entry.get('reason') is not None else None
+        out.append(ResetEvent(target=target.strip(), at_ms=at_ms, refill_pct=refill, reason=reason))
+    return out

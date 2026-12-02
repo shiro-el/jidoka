@@ -62,7 +62,7 @@ When allocating subscription quota pools across models and cross-vendor reviewer
 
 - **Two complementary modes:**
   - **Mode A (`batch`, CP-SAT):** Assigns a concrete set of tasks to `(impl_model, review_models)` under hard cross-vendor, distinct-reviewer, multi-pool weekly cap (e.g., shared `claude:all` + scoped `claude:fable`), 5-hour exhaustion, and per-vendor CONWIP constraints. On `INFEASIBLE`, report `infeasible_assumptions` (unsat core) directly rather than silently relaxing constraints.
-  - **Mode B (`pacing`, GLOP LP):** Partitions `[now, horizon_end]` across exact vendor reset timestamps so pools resetting sooner are spent before spoilage while scarce far-from-reset pools are conserved. Emits per-segment routing shares, target daily burn rates, projected spoilage, and **shadow/bid prices** per pool.
+  - **Mode B (`pacing`, GLOP LP):** Partitions `[now, horizon_end]` across exact vendor reset timestamps (including announced bonus resets via `--reset-event TARGET=ISO` or `plan.reset_events`) so pools resetting sooner are spent before spoilage while scarce far-from-reset pools are conserved. Emits per-segment routing shares, multi-cycle capacities, target daily burn rates, projected spoilage, and **shadow/bid prices** per pool.
 - **Guardrails:**
   - Never collapse physical dimensions into USD weights; compare `quality_first` vs `balanced_pacing` Pareto profiles (`--quality-slack`) instead.
   - Supply burn rates (`pool_burn`) from `config.toml` `[quota.*]`, `jidoka quota --calibrate` (checking `stale_warning`), or G3-approved `assumptions.md`—never invent hidden numbers.

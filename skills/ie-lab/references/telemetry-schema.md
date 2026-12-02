@@ -14,7 +14,7 @@ All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overri
 - `jidoka ingest --git <repo> | --github | --github-repo <owner/repo> | --github-jobs <path> | --github-prs <path> [--with-logs]` — Run targeted git or GitHub enrichment (pass `--with-logs` to also ingest agent logs in the same run).
 - `jidoka sql "<query>"` — Execute a read-only SQL query against `sessions.db` (or open `file:<path>?mode=ro` from Python `sqlite3`).
 - `jidoka quota [--source claude|codex|agy] [--cached] [--no-store] [--calibrate]` — Probe live subscription quota remaining and reset windows from Claude (`stream-json` `get_usage`), Codex (`app-server` `account/rateLimits/read`), and Antigravity (`agy -p "/usage"`), store snapshots in `quota_snapshot`, and optionally estimate current-window burn rates.
-- `jidoka allocate --plan <path> [--mode auto|batch|pacing|both] [--live|--cached]` — Solve Mode A batch assignment (CP-SAT) and/or Mode B multi-period reset-boundary pacing (GLOP LP) with optional `--extra opt` (`ortools`).
+- `jidoka allocate --plan <path> [--mode auto|batch|pacing|both] [--live|--cached] [--reset-event TARGET=ISO]` — Solve Mode A batch assignment (CP-SAT) and/or Mode B multi-period reset-boundary pacing (GLOP LP, supporting announced extra resets) with optional `--extra opt` (`ortools`).
 
 ## 2. Canonical SQLite Views & Tables (`sessions.db`)
 
