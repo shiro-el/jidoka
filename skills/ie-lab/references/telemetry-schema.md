@@ -1,6 +1,6 @@
 # Telemetry Schema, CLI Commands, and Measurement Traps
 
-Load this reference whenever a study queries `~/.jidoka/sessions.db` or reads `~/.jidoka/config.toml`.
+Load this reference whenever a study queries `~/.jidoka/sessions.db`, reads `~/.jidoka/config.toml`, or uses Netdata host metrics.
 
 ## 1. Thin Data-Layer CLI Commands
 
@@ -13,8 +13,21 @@ All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overri
 - `jidoka ingest [--repo <path>] [--t3-db <path>] [--if-idle] [--no-git] [--no-github]` — Incrementally load Claude Code, Codex, and Antigravity logs, extract T3 `approval`/`dispatch` waits, incrementally enrich discovered local git repos, and (when `[telemetry.github].repos` is configured) incrementally sync GitHub PRs and Actions `?filter=all` jobs via `gh`. `--if-idle` exits `0` with `{"skipped": "locked"}` if another ingest holds the lock. Never pass `--full` casually (it deletes and rebuilds the DB).
 - `jidoka ingest --git <repo> | --github | --github-repo <owner/repo> | --github-jobs <path> | --github-prs <path> [--with-logs]` — Run targeted git or GitHub enrichment (pass `--with-logs` to also ingest agent logs in the same run).
 - `jidoka sql "<query>"` — Execute a read-only SQL query against `sessions.db` (or open `file:<path>?mode=ro` from Python `sqlite3`).
+- `jidoka netdata` — List charts and dimensions from the Netdata Agent at `127.0.0.1:19999`. Add `--chart <id>` to read a series.
 - `jidoka quota [--source claude|codex|agy] [--cached] [--no-store] [--calibrate]` — Probe live subscription quota remaining and reset windows from Claude (`stream-json` `get_usage`), Codex (`app-server` `account/rateLimits/read`), and Antigravity (`agy -p "/usage"`), store snapshots in `quota_snapshot`, and optionally estimate current-window burn rates.
 - `jidoka allocate --plan <path> [--mode auto|batch|pacing|both] [--live|--cached] [--reset-event TARGET=ISO]` — Solve Mode A batch assignment (CP-SAT) and/or Mode B multi-period reset-boundary pacing (GLOP LP, supporting announced extra resets) with optional `--extra opt` (`ortools`).
+
+### Netdata Host Metrics
+
+Netdata retains all series its collectors produce in its own time-series database. Choose the charts, dimensions, and aggregation when analyzing a study. Read chart units, available dimensions, and retention bounds from the catalog. Large results return an `output` file path. Use `--output` to save the query result directly in the study directory.
+
+```sh
+jidoka netdata --chart system.cpu --after=-300 --points=300 --tier=0
+```
+
+For a reproducible join, use absolute Unix seconds in `--after` and `--before` and convert Netdata sample timestamps to the millisecond time base of `sessions.db`. Confirm the execution host from independent evidence before joining by host and overlapping time. The current session schema has no execution-host key. Record unmatched runs and uncovered intervals, including null samples and retention gaps.
+
+Check the returned `view_update_every` and `db_points_per_tier` before interpreting short waits or spikes. Host-wide measurements show conditions during a run. Attributing resource consumption to an individual run requires process or cgroup measurements linked to that run.
 
 ## 2. Canonical SQLite Views & Tables (`sessions.db`)
 

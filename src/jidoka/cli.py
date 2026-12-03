@@ -6,6 +6,8 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 from jidoka import installer, skill_validator
 from jidoka.config import context_locations, load_config, load_contexts
@@ -273,6 +275,23 @@ def cmd_sql(args: argparse.Namespace) -> dict:
     finally:
         c.close()
     return {'columns': [d[0] for d in cur.description or ()], 'rows': rows, 'row_count': len(rows)}
+
+
+def cmd_netdata(args: argparse.Namespace) -> dict:
+    path = 'charts'
+    if args.chart:
+        params = {
+            'chart': args.chart, 'after': args.after, 'before': args.before,
+            'points': args.points, 'options': 'jsonwrap',
+        }
+        if args.tier is not None:
+            params['tier'] = args.tier
+        path = 'data?' + urlencode(params)
+    try:
+        with urlopen(f'http://127.0.0.1:19999/api/v1/{path}', timeout=30) as response:
+            return json.load(response)
+    except (OSError, ValueError) as e:
+        raise StorageError(f'Netdata {path.split("?")[0]}: {e}') from e
 
 
 def _operator_schedule(cfg) -> tuple[str | None, list[str]]:
@@ -558,6 +577,12 @@ def build_parser() -> argparse.ArgumentParser:
     add('path', cmd_path, 'print the jidoka home and telemetry database paths')
     p = add('sql', cmd_sql, 'run a read-only SQL query against sessions.db')
     p.add_argument('query', help='SQL query to execute in read-only mode')
+    p = add('netdata', cmd_netdata, 'read the local Netdata chart catalog or a recorded time series')
+    p.add_argument('--chart', help='chart ID from the catalog, e.g. system.cpu')
+    p.add_argument('--after', type=int, default=-60, help='start in Unix seconds or relative seconds (default: -60)')
+    p.add_argument('--before', type=int, default=0, help='end in Unix seconds or relative seconds (default: 0)')
+    p.add_argument('--points', type=int, default=60, help='requested output points for --chart (default: 60)')
+    p.add_argument('--tier', type=int, choices=(0, 1, 2), help='storage tier (default: selected by Netdata)')
     p = add('quota', cmd_quota, 'probe or read subscription quota remaining and reset windows (Claude, Codex, Agy)')
     p.add_argument('--source', action='append', default=[], choices=QUOTA_SOURCES,
                    help='provider source to probe or read (repeatable; default: claude, codex, agy)')
