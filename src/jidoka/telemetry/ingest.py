@@ -460,6 +460,7 @@ def run_ingest(settings: IngestSettings) -> dict:
     db.begin()
     for q in POST_SQL:
         db.x(q)
+    t3.link_delegations(db)
     tag_bots(db, settings.bot_markers, settings.recompute_bots)
     db.set_meta('last_sync:logs', str(int(time.time() * 1000)))
     db.x('COMMIT')

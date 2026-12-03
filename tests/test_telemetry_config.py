@@ -4,12 +4,16 @@ from support.db import query
 from support.telemetry import (
     AGY_CONV,
     CLAUDE_A,
+    SECOND,
     T0,
     agy_path,
     agy_records,
     claude_a_records,
     claude_path,
     claude_prompt,
+    claude_reply,
+    iso,
+    with_session,
     write_jsonl,
     write_t3_state,
 )
@@ -79,6 +83,34 @@ def test_t3_state_db_comes_from_config(cli, tmp_path):
     cli.write_config(f'[telemetry]\nt3_state_db = "{state}"\n')
     cli.ok('ingest')
     assert query(db, db_query, (AGY_CONV,)) == [('thread-child', 'subagent', CLAUDE_A)]
+
+
+def test_t3_delegated_child_links_to_its_delegate_task_call(cli, tmp_path):
+    """Catches T3-delegated children losing the spawning delegate_task call and its role."""
+    import json
+
+    out = 'Created At: x\n' + json.dumps({'taskId': 't1', 'childThreadId': 'thread-child'})
+    parent = with_session([
+        claude_prompt('d-u1', None, 'd-p1', T0, 'delegate it'),
+        claude_reply('d-a1', 'd-u1', 'msg_d1', T0 + SECOND,
+                     [{'type': 'tool_use', 'id': 'toolu_d1', 'name': 'mcp__t3-code__delegate_task',
+                       'input': {'role': 'review', 'task': 'review the diff'}}],
+                     {'input_tokens': 1, 'output_tokens': 1}),
+        {'type': 'user', 'uuid': 'd-u2', 'parentUuid': 'd-a1', 'timestamp': iso(T0 + 2 * SECOND),
+         'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_d1',
+                                                  'content': out}]}},
+    ], CLAUDE_A)
+    write_jsonl(claude_path(cli.home, CLAUDE_A), parent)
+    write_jsonl(agy_path(cli.home, AGY_CONV), agy_records())
+    state = write_t3_state(tmp_path / 'statev2.sqlite', [
+        {'thread': 'thread-parent', 'provider': 'claudeAgent', 'native': CLAUDE_A},
+        {'thread': 'thread-child', 'provider': 'antigravity', 'native': AGY_CONV, 'parent': 'thread-parent'},
+    ])
+    cli.write_config(f'[telemetry]\nt3_state_db = "{state}"\n')
+    cli.ok('ingest')
+    db = Path(cli.ok('path').json['sessions'])
+    assert query(db, '''SELECT spawn_tool, spawn_role FROM v_canonical_run WHERE external_id = ?''',
+                 (AGY_CONV,)) == [('delegate_task', 'review')]
 
 
 def test_t3_extract_waits_isolates_missing_tables_and_filters_user_input_and_unresolved(cli, tmp_path):

@@ -20,7 +20,7 @@ All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overri
 
 Query the canonical views rather than raw vendor columns:
 
-- **`v_canonical_run`**: `session_id`, `root_session_id`, `depth`, `source` (`claude`|`codex`|`agy`), `external_id`, `relation`, `parent_session_id`, `t3_thread_id`, `provider`, `model`, `workdir`, `repo`, `git_branch`, `is_bot`, `started_at`, `ended_at`.
+- **`v_canonical_run`**: `session_id`, `root_session_id`, `depth`, `source` (`claude`|`codex`|`agy`), `external_id`, `relation`, `parent_session_id`, `t3_thread_id`, `provider`, `model`, `workdir`, `repo`, `git_branch`, `is_bot`, `started_at`, `ended_at`, `spawned_by_tool_call_id` (the `Agent`/`Task`/`delegate_task` call that spawned this session; T3 children are linked via the call output's `childThreadId`), `spawn_tool`, `spawn_role` (`delegate_task` input `role` such as `implementation`/`review`/`research`, else the Claude `agent_type`).
 - **`v_canonical_turn_interval`**: `turn_id`, `session_id`, `start_ms`, `end_ms` (falls back to latest model response), `end_source` (`explicit`|`inferred_response`), `status`, `trigger`, `is_human` (`1` for `human`/`sdk`, `0` for automated notifications/peer/parent messages).
 - **`v_canonical_model_response`**: `response_id`, `session_id`, `turn_id`, `source`, `provider`, `model`, `created_at`, `uncached_in`, `cache_read`, `cw5m`, `cw1h`, `out`, `reasoning`, `native_cost_usd` (always `NULL` by design), `is_api_error`.
 - **`v_canonical_session_coverage`**: `session_id`, `root_session_id`, `source`, `pr_link_count`, `file_edit_count`, `compaction_count`.

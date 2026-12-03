@@ -88,10 +88,16 @@ primary_model AS (
 )
 SELECT s.id AS session_id, t.root_session_id, t.depth, src.name AS source, s.external_id,
        s.relation, s.parent_session_id, s.t3_thread_id, m.provider, m.name AS model,
-       w.path AS workdir, r.name AS repo, s.git_branch, s.is_bot, s.started_at, s.ended_at
+       w.path AS workdir, r.name AS repo, s.git_branch, s.is_bot, s.started_at, s.ended_at,
+       s.spawned_by_tool_call_id, st.name AS spawn_tool,
+       CASE WHEN st.name = 'delegate_task' AND json_valid(sb.text) THEN json_extract(sb.text, '$.role')
+            ELSE s.agent_type END AS spawn_role
 FROM session s
 JOIN source src ON src.id = s.source_id
 LEFT JOIN tree t ON t.session_id = s.id
+LEFT JOIN tool_call sc ON sc.id = s.spawned_by_tool_call_id
+LEFT JOIN tool st ON st.id = sc.tool_id
+LEFT JOIN blob sb ON sb.id = sc.input_blob_id
 LEFT JOIN primary_model pm ON pm.session_id = s.id AND pm.rn = 1
 LEFT JOIN model m ON m.id = pm.model_id
 LEFT JOIN workdir w ON w.id = s.workdir_id

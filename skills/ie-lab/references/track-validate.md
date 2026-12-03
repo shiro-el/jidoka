@@ -1,6 +1,6 @@
 # Track: Validate (Calibration, Paired Replay, DOE, and Simulation)
 
-Use when the client's decision compares **A vs B**—such as downgrading a reviewer tier, changing a prompt/model/routing policy, or tuning WIP/retry caps—and observational data cannot settle causality.
+Use when the client's decision compares **A vs B**—such as downgrading a reviewer tier, changing a prompt/model/routing policy, reorganizing how agents are arranged (roles, phases, who sees whose output), or tuning WIP/retry caps—and observational data cannot settle causality.
 
 ## 1. Mandatory Entry Gate (G3 Walk-through & Purpose)
 
@@ -31,6 +31,7 @@ Unpaired live trials on PRs are dominated by task-difficulty variance. Whenever 
 - Run both blind from fresh contexts, stratified by `diff_class`.
 - Compute paired deltas (`candidate - baseline`), exact two-sided **McNemar p-value** on discordant pairs (`b`, `c`), and conservative paired CIs.
 - **Small-`n` agreement trap:** Zero discordant pairs (`b = c = 0`) on a small fixture does **not** prove equivalence; report the sample-size-governed CI width alongside `max_drop`.
+- **Organization-structure changes:** Hold models, prompts, and effort fixed in both arms so structure is the only factor. The unit of analysis is the root task (`root_session_id`), not child sessions. Before comparing outcomes, run a manipulation check per root: child counts by `spawn_role` and `depth` from `v_canonical_run`, and the spawning briefs (`spawned_by_tool_call_id` → `tool_call.input_blob_id`) to confirm each arm actually ran the intended structure (for example, independent judges were not given sibling outputs). Roots that ran the wrong structure are reported, not silently dropped.
 
 ## 4. Prospective Cluster-Aware 2-Arm Live Trial (DOE)
 

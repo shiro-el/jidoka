@@ -259,3 +259,18 @@ def test_incremental_git_preserves_historical_escape_targets_and_dedupes_worktre
     r3 = cli.ok('ingest').json
     assert r3['enrichment']['git'][0]['up_to_date'] is True
     assert r3['enrichment']['git'][0]['commits_inspected'] == 0
+
+
+def test_git_enrichment_survives_non_utf8_diff(cli, tmp_path):
+    """Catches a Latin-1 source file in history crashing ingest with UnicodeDecodeError."""
+    repo = tmp_path / 'latin1-app'
+    repo.mkdir()
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.email', 'dev@example.invalid')
+    git(repo, 'config', 'user.name', 'dev')
+    (repo / 'legacy.c').write_bytes('/* caf\xe9 */\nint x = 1;\n'.encode('latin-1'))
+    _commit(repo, 'feat: legacy source (#1)', BASE_TS)
+
+    cli.ok('ingest', '--git', repo)
+    db = Path(cli.ok('path').json['sessions'])
+    assert query(db, "SELECT pr_number FROM work_item WHERE repo = 'latin1-app'") == [(1,)]

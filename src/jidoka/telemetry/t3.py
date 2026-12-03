@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import time
 
@@ -112,6 +113,39 @@ def refresh_meta(db, t3_db):
                      (psid, t_rel or 'subagent', sid))
     db.x('COMMIT')
     return extra_roots
+
+
+_CHILD_THREAD_RE = re.compile(r'"childThreadId"\s*:\s*"([^"]+)"')
+
+
+def link_delegations(db) -> int:
+    """Point T3 delegated child sessions at the `delegate_task` call that spawned them.
+
+    Claude's native `Agent` children are linked through `toolUseResult.agentId`; T3 children
+    are only identifiable through the `childThreadId` in the delegate_task output. The call's
+    input carries the delegation `role` and brief, which v_canonical_run exposes as spawn_role.
+    """
+    first_session = {}
+    for sid, tid in db.x('''SELECT id, t3_thread_id FROM session
+                             WHERE t3_thread_id IS NOT NULL AND spawned_by_tool_call_id IS NULL
+                             ORDER BY coalesce(started_at, 0), id''').fetchall():
+        first_session.setdefault(tid, sid)
+    if not first_session:
+        return 0
+    linked = 0
+    for cid, out in db.x('''SELECT tc.id, b.text FROM tool_call tc
+                              JOIN tool t ON t.id = tc.tool_id
+                              JOIN blob b ON b.id = tc.output_blob_id
+                             WHERE t.name = 'delegate_task'
+                               AND tc.id NOT IN (SELECT spawned_by_tool_call_id FROM session
+                                                  WHERE spawned_by_tool_call_id IS NOT NULL)
+                             ORDER BY tc.id''').fetchall():
+        m = _CHILD_THREAD_RE.search(out or '')
+        sid = first_session.pop(m.group(1), None) if m else None
+        if sid is not None:
+            db.x('UPDATE session SET spawned_by_tool_call_id = ? WHERE id = ?', (cid, sid))
+            linked += 1
+    return linked
 
 
 def _pick_session_for_thread(sessions: list[tuple[int, int | None, int | None]], ts_ms: int) -> int | None:

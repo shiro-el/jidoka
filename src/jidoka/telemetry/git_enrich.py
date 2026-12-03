@@ -151,7 +151,7 @@ def classify_diff(
 
 
 def _git(repo: Path, *args: str) -> str:
-    r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True)
+    r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, errors='replace')
     if r.returncode != 0:
         raise UsageError(f'git -C {repo} {" ".join(args)} failed: {r.stderr.strip()}')
     return r.stdout

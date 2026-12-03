@@ -55,7 +55,7 @@ Route sequentially from Q1 to Q4. A single engagement may route to **one track o
 | **Q1.** Is the system, architecture, or workflow **not yet executed** (planning / redesign)? | **Design** — Load [references/track-design.md](references/track-design.md). |
 | **Q2.** Does the decision require **root-cause diagnosis** of past execution, bottlenecks, rework, or defects? | **Diagnose** — Load [references/track-diagnose.md](references/track-diagnose.md) (and [references/telemetry-schema.md](references/telemetry-schema.md) if using telemetry). |
 | **Q3.** Does the decision require **longitudinal drift, resource, or safety-boundary monitoring**? | **Monitor** — Load [references/track-monitor.md](references/track-monitor.md) (and [references/telemetry-schema.md](references/telemetry-schema.md)). |
-| **Q4.** Does the decision compare **A vs B** (reviewer swap, prompt/model change, WIP/policy change)? | **Validate** — Load [references/track-validate.md](references/track-validate.md). Requires As-Is baseline / reference mode and G3 walk-through. |
+| **Q4.** Does the decision compare **A vs B** (reviewer swap, prompt/model change, agent organization change, WIP/policy change)? | **Validate** — Load [references/track-validate.md](references/track-validate.md). Requires As-Is baseline / reference mode and G3 walk-through. |
 
 If none of Q1–Q4 fits, return to problem framing with the client rather than forcing a tool.
 
