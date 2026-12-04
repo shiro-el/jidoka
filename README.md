@@ -22,6 +22,7 @@ Instead of locking agents into rigid analysis schemas or forcing them to run eve
   - `Validate` — G3 walk-through, seeded-defect Clopper-Pearson calibration, paired McNemar replay, cluster-aware DOE, SimPy CRN
   - `Monitor` — delay-justified longitudinal trends, model-mix shift annotations, exact safety-boundary violation lists, G1 re-intake triggers
   - `Instrument` — telemetry bootstrap, billing/pricing setup, operating context, unknown-harness discovery
+- **Orthogonal Cross-Boundary Systems Lens (`references/boundary-systems.md`):** Loaded alongside any track for coupled multi-system studies — `Flow / Sharing / Fit` dependency map, dual-clock VSM PCE (`PCE_auto` + `hold_time_staleness`), operational USL ($\alpha$-tax vs $\beta$-tax), multi-controller process-model divergence (STPA matrix + MAST `FM-4`), and non-scalarized Transaction-vs-Holding cost frontiers.
 
 ### 2. Thin Data-Layer CLI (`jidoka`)
 

@@ -32,9 +32,11 @@ Ask only for unconfigured items, one focused section at a time:
    - Workspace location: external `~/.jidoka/projects/<repo-slug>/` (default, clean git tree) vs `<repo>/.jidoka/` via `jidoka init --in-repo --repo <path>`.
    - Short `operator.md` / `context.md` (3–5 plain-language bullets): primary decision maker & engineering goals, irreversible surfaces (DB migrations, prod deploys, auth, external messages), how reviews actually work, and heavy CI/worktree constraints.
 
-## 4. Unknown-Harness Discovery
+## 4. Unknown-Harness & Cross-Boundary Discovery
 
 When the client uses an unsupported agent log source (e.g., Cursor, OpenCode, Pi, custom OTel), inspect real sample records and document every field before querying it: `name`, `counter_semantics` (`cumulative` vs `incremental`), `unit`, and `missing_handling` (never coerce missing/NULL fields to zero).
+
+For cross-system studies lacking a global `trace_id`, follow the tiered correlation ladder in `references/telemetry-schema.md` (Tier 0: enable `[telemetry.github].repos` and join via natural composite keys; Tier 1: append-only JSONL boundary logs for ephemeral GC/slot/hook controllers; Tier 2: explicit env correlation propagation only if Tier 0+1 join coverage fails MSA).
 
 ## 5. Confirm, Write, and Validate
 

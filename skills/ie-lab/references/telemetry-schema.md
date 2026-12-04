@@ -58,6 +58,11 @@ Before citing any telemetry number in a study, run a quick Python/SQL MSA check 
    - **Push-echo decoy:** Never substring-grep tool payloads for `git push` or lock names (matches prompts, `grep`, and echoes). Inspect executed `command_exec` rows or structured lock logs.
    - **PR vs commit cohorts:** Separate `item_kind = 'pr'` from `item_kind = 'commit'` in escape denominators.
    - **`NO_VERDICT` separation:** Never fold `NO_VERDICT` into `PASS`. Report `PASS / (PASS + FAIL)` alongside `decided_rate`.
+5. **Cross-boundary correlation & MSA (when joining multiple execution systems):**
+   - **Tier 0 (Natural Composite Join Keys — use first):** Enable `[telemetry.github].repos` for `ci`/`review` waits, then correlate via three existing natural keys instead of requiring a global `trace_id`: (a) **Work-Item Key** `(repo_key, pr_number, head_sha)` linking `pr_link`, `work_item`, `work_item_commit`, GitHub Jobs, and `defect_escape`; (b) **Workspace Key** `(workdir, git_branch, [start_ms, end_ms])` linking `session`, T3 `worktreePath`, GC, and slot leases; (c) **Lineage Key** `(root_session_id, t3_thread_id, run_id)` linking coordinator, delegated children, and `approval`/`dispatch` waits.
+   - **Tier 1 (Ephemeral Daemon Boundary JSONL):** For controllers absent from agent/GitHub logs (e.g., worktree GC, DB slot pools, hook failures), emit minimal append-only JSONL rows (`ts_ms`, `controller`, `event`, `resource_kind`, `resource_id`, `workdir`, `branch`, `pr_number`, `head_sha`, `wait_ms`, `outcome`, `reason`) and map positive lock/slot waits to `wait_interval(bucket='lock')`.
+   - **Tier 2 (Explicit Correlation Propagation):** Introduce cross-tool env `correlation_id` propagation only when Tier 0+1 leaves unmatched boundary coverage too high for the study decision.
+   - **Required Boundary MSA Gates:** Always report **`join_coverage_rate`** (fraction of in-scope work items linked across all relevant subsystems) and **`clock_skew_check`** (local host timestamps vs remote CI/PR UTC timestamps) before claiming a cross-boundary bottleneck; fail closed if coverage is insufficient.
 
 ## 4. Operator Config Schema (`~/.jidoka/config.toml`)
 

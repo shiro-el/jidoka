@@ -31,6 +31,7 @@ Before parallelizing work across lanes or worktrees, write a small Python script
    - Right side: mitigative barriers (canary, feature flag, tested backup/restore, down-migration).
    - Barrier degradation: what silently disables each barrier, and what check detects degradation.
 4. **No single-point failures on irreversible hazards:** Every minimal cut set on an irreversible hazard must have effective order ≥ 2 (events + blocking preventive barriers + mitigative barriers).
+5. **Multi-controller & cross-boundary seams:** When multiple asynchronous controllers share mutable resources (worktrees, branches, slots, PR heads) or cadences diverge across boundaries, extend STPA with the Shared-Resource Multi-Controller Matrix, `Flow / Sharing / Fit` dependency map, and non-scalarized Transaction-vs-Holding frontier in `references/boundary-systems.md`.
 
 ## 4. Three-Tier Risk Authority & Repository-Verified Barriers
 

@@ -52,6 +52,7 @@ Route sequentially from Q1 to Q4. A single engagement may route to **one track o
 | Question | If Yes → Load Reference |
 |---|---|
 | **Data/Measurement Gate:** Do we need telemetry/config that is missing, stale, or untrusted? | Load [references/track-instrument.md](references/track-instrument.md) and [references/telemetry-schema.md](references/telemetry-schema.md) first. |
+| **Cross-Boundary Lens (Orthogonal):** Does the problem span interactions across multiple execution systems (parallel agents, harness, GC/daemons, CI/DB slots, or operator `away_gap`)? | Also load [references/boundary-systems.md](references/boundary-systems.md) alongside the selected track(s) below. |
 | **Q1.** Is the system, architecture, or workflow **not yet executed** (planning / redesign)? | **Design** — Load [references/track-design.md](references/track-design.md). |
 | **Q2.** Does the decision require **root-cause diagnosis** of past execution, bottlenecks, rework, or defects? | **Diagnose** — Load [references/track-diagnose.md](references/track-diagnose.md) (and [references/telemetry-schema.md](references/telemetry-schema.md) if using telemetry). |
 | **Q3.** Does the decision require **longitudinal drift, resource, or safety-boundary monitoring**? | **Monitor** — Load [references/track-monitor.md](references/track-monitor.md) (and [references/telemetry-schema.md](references/telemetry-schema.md)). |

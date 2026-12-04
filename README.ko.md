@@ -22,6 +22,7 @@ Read this in [English](README.md).
   - `Validate` — G3 가정 검토, 주입 결함 Clopper-Pearson 보정, 쌍대 McNemar 리플레이, 군집 인지 DOE, SimPy CRN
   - `Monitor` — 지연 기반 종단 추이 감시, 모델 구성 전환 주석, 정확한 안전 경계 위반 목록, G1 재접수 트리거
   - `Instrument` — 텔레메트리 초기화, 과금·단가 설정, 운영 맥락 작성, 미지원 하네스 탐색
+- **직교 교차 경계 시스템 렌즈 (`references/boundary-systems.ko.md`):** 다중 실행 계 결합 연구 시 선택 트랙과 병행 로드 — `Flow / Sharing / Fit` 의존성 지도, 이중 시계 VSM PCE(`PCE_auto` + `hold_time_staleness`), 운영적 USL($\alpha$-세금 vs $\beta$-세금), 다중 제어기 프로세스 모델 불일치(STPA 매트릭스 + MAST `FM-4`), 비-스칼라 거래-보유 비용 프론티어.
 
 ### 2. 얇은 데이터 계층 CLI (`jidoka`)
 

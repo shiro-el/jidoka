@@ -39,3 +39,4 @@ Define explicit conditions under which Monitor triggers a new **Diagnose** study
 - Sustained compaction spike or cache-hit collapse across ≥ 2 windows without an explanatory `model_shift`.
 - Any `hook_bypass` or `ci_skip` on a `guarded-irreversible` or `prod-critical` surface, or recurring bypasses across windows.
 - Divergence from the study's reference mode (e.g., rising human interventions per tree or rising post-merge escapes).
+- **Cross-boundary health triggers:** When tracking multi-system workflows, also monitor `PCE_auto`, USL $\alpha$/$\beta$-tax shares, `hold_time_staleness` rework rate, and exact `FM-4` controller divergence incident lists per `references/boundary-systems.md`.

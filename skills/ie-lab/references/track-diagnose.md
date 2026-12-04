@@ -30,6 +30,7 @@ Match your investigation to the client's symptom instead of running every metric
 - **Parent-scoped Fork-Join stragglers:** Group parallel child waves strictly within `(root_session_id, parent_session_id)`. Wave completion equals `max_i T_i`. High `straggler_delay_ms` means adding more parallel workers will not speed up delivery—split the straggler slice or reduce its variance.
 - **Empirical rework loops:** Measure actual extra rounds, tokens, and waits from `FAIL` verdicts; do not extrapolate steady-state `1/(1-p)` queueing curves onto finite episodic work.
 - **5-bucket wait split:** `ci`, `review`, `approval`, `dispatch`, `lock` (plus `unattributed_idle_ms` disclosed in Coverage Notes).
+- **Cross-boundary coupling:** When delays span agents, harness/daemons, CI/DB slots, or operator `away_gap`, pair this section with `references/boundary-systems.md` for dual-clock VSM PCE (`PCE_auto` + `hold_time_staleness`) and operational USL ($\alpha$-tax vs $\beta$-tax) decomposition.
 
 ## 4. MAST 14-Mode Failure Pareto (For Failed / Retried / Escalated Runs)
 
@@ -38,6 +39,7 @@ Classify each failure incident by its earliest causal structural mode (not anecd
 - **FM-1 (Design & Spec):** `FM-1.1` Disobey task spec, `FM-1.2` Disobey role spec, `FM-1.3` Step repetition/polling, `FM-1.4` Loss of history/compaction, `FM-1.5` Unaware of termination.
 - **FM-2 (Inter-Agent Misalignment):** `FM-2.1` Conversation reset, `FM-2.2` Fail to clarify, `FM-2.3` Task derailment, `FM-2.4` Information withholding in brief, `FM-2.5` Ignored other agent's input, `FM-2.6` Reasoning-action mismatch.
 - **FM-3 (Verification & Termination):** `FM-3.1` Premature termination, `FM-3.2` No/incorrect verification, `FM-3.3` Weak verification.
+- **FM-4 (Cross-Controller & Environment Divergence):** For failures at the agent↔harness/daemon/infra seam (premature reclamation, external head/state mutation, broken feedback loops), apply `FM-4.1`–`FM-4.3` in `references/boundary-systems.md`.
 
 Quantify by both **incident count share** and **rework token / critical-path time share** to target the vital few (~80% of impact).
 

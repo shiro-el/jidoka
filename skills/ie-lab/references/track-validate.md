@@ -49,3 +49,4 @@ Use for explicit WIP cap (`CONWIP`), retry cap, or warm-pool comparisons (`uv ru
 - Replay Policy A and Policy B on **Common Random Numbers (CRN)** so paired differences isolate policy effects.
 - Check **reference mode reproduction** first (does the baseline twin reproduce observed lead times and rework?) and inspect `mean`/`p95` lead time, throughput, rework load, and `unresolved_items` together.
 - Treat a simulated win as input to a bounded live trial, never as final proof (twins miss unmeasured contention like shared locks or context degradation at high WIP).
+- For coupled multi-system sweeps (shared slot pools, operator `away_gap`, hold-time staleness rebase hazards, or parametric USL WIP sweeps), parameterize boundary contention and coherency strictly from measured telemetry or G3-approved `assumptions.md` per `references/boundary-systems.md`.
