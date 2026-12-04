@@ -155,7 +155,7 @@ def test_session_verdicts_and_pr_agent_actions_view(tmp_path):
         msg2 = db.ins('message', {
             'session_id': s2, 'event_id': ev2, 'external_id': 'msg-2', 'role': 'assistant', 'kind': 'response',
         })
-        b2 = db.blob('**Verdict: `APPROVE`**\nAll findings addressed.')
+        b2 = db.blob('**Verdict: `APPROVE`**\nNo P0 or P1 findings remain.')
         db.ins('content_block', {'message_id': msg2, 'idx': 0, 'type': 'text', 'blob_id': b2})
 
         # Agent-executed PR actions (CLI gh pr comment + MCP pull_request_review)

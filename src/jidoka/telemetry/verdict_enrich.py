@@ -43,6 +43,9 @@ def parse_verdict_from_text(text: str) -> tuple[str | None, str | None]:
     if verdict is None:
         return None, None
 
+    if verdict != 'FAIL':
+        return verdict, None
+
     p_levels = _P_LEVEL_RE.findall(text)
     highest_p = min(p_levels) if p_levels else None
     return verdict, highest_p
@@ -161,7 +164,9 @@ def ingest_session_verdicts(db: DB) -> dict:
                    VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(work_item_id, reviewer_model, round) DO UPDATE SET
                      verdict = excluded.verdict,
-                     p_level = coalesce(excluded.p_level, verdict.p_level)''',
+                     p_level = CASE WHEN excluded.verdict = 'FAIL'
+                                    THEN coalesce(excluded.p_level, verdict.p_level)
+                                    ELSE NULL END''',
                 (wid, reviewer_model, round_num, verdict_val, p_level),
             )
             upserted += 1
