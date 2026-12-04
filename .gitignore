@@ -15,6 +15,3 @@ build/
 .eval-results/
 *.sqlite
 *.db
-
-# Local skill review translations (keep README.ko.md tracked)
-skills/**/*.ko.*

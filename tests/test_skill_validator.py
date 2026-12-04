@@ -102,12 +102,18 @@ def test_bad_plugin_manifest_is_reported(tmp_path):
 
 def test_openai_yaml_inline_comments_quotes_and_tool_names(tmp_path):
     """Catches YAML inline comments failing, bad single quotes passing, or gemini-cli triggering model bans."""
-    skill = valid_skill(tmp_path / 'skills')
+    skill = make_skill(
+        tmp_path / 'skills', 'ie-audit',
+        body='Body.\n',
+        files={
+            'agents/openai.yaml': (
+                'interface:\n  display_name: "Sample" # trailing comment\n'
+                '  short_description: \'It\'\'s fine\' # ok\n'
+            ),
+        },
+    )
     (skill / 'SKILL.md').write_text(
         f'---\nname: {skill.name}\ndescription: Works with gemini-cli and codex.\n---\nBody.\n'
-    )
-    (skill / 'agents' / 'openai.yaml').write_text(
-        'interface:\n  display_name: "Sample" # trailing comment\n  short_description: \'It\'\'s fine\' # ok\n'
     )
     assert violations(tmp_path) == set()
 
@@ -115,3 +121,87 @@ def test_openai_yaml_inline_comments_quotes_and_tool_names(tmp_path):
         "interface:\n  display_name: 'an' invalid string'\n"
     )
     assert 'codex-manifest' in violations(tmp_path)
+
+
+@pytest.mark.parametrize('rule, build', [
+    (
+        'orphan-ref',
+        lambda r: make_skill(
+            r, 'ie-audit',
+            body='See [m](references/method.md).\n',
+            files={'references/method.md': '# Method\n', 'references/method.ko.md': '# 방법\n'},
+        ),
+    ),
+    (
+        'missing-ref',
+        lambda r: make_skill(
+            r, 'ie-audit',
+            body='See [m](references/method.md).\n',
+            files={'references/method.md': 'Cross-check `references/ghost.md` §2.\n'},
+        ),
+    ),
+    (
+        'missing-anchor',
+        lambda r: make_skill(
+            r, 'ie-audit',
+            body='See [m](references/method.md#does-not-exist).\n',
+            files={'references/method.md': '## Real Heading\n'},
+        ),
+    ),
+    (
+        'missing-section',
+        lambda r: make_skill(
+            r, 'ie-audit',
+            body='See [m](references/method.md) and [b](references/other.md).\n',
+            files={
+                'references/method.md': '## 1. First\nSee `references/other.md` §9.\n',
+                'references/other.md': '## 1. Only One\n',
+            },
+        ),
+    ),
+    (
+        'cli-drift',
+        lambda r: make_skill(
+            r, 'ie-audit',
+            body='Run `jidoka nonexistent-subcmd` first.\n',
+        ),
+    ),
+])
+def test_static_boundary_violations_are_caught(tmp_path, rule, build):
+    """Catches orphan mirrors, broken non-link refs, missing anchors/sections, and unknown CLI subcommands."""
+    build(tmp_path)
+    assert rule in violations(tmp_path)
+
+
+def test_valid_inline_ref_anchor_and_section_pass(tmp_path):
+    """Catches false positives on conforming backtick references with valid §N sections and #anchors."""
+    make_skill(
+        tmp_path, 'ie-audit',
+        body='Load [a](references/a.md#section-one) and [b](references/b.md).\n',
+        files={
+            'references/a.md': '## Section One\nApply `references/b.md` §2.\n',
+            'references/b.md': '## 1. Setup\n## 2. Gates\n',
+        },
+    )
+    assert violations(tmp_path) == set()
+
+
+def test_telemetry_schema_parity_catches_real_drift_classes(tmp_path):
+    """Catches omitted CLI commands (e.g. netdata), missing view columns, phantom views, and missing config sections."""
+    broken_schema = (
+        '# Telemetry Schema\n\n'
+        '- `jidoka path`\n'
+        '- **`v_canonical_quota_latest`**: `used_pct`\n'
+        '- **`v_canonical_phantom`**: `id`\n\n'
+        '```toml\n'
+        '[telemetry]\n'
+        '[nonexistent_section]\n'
+        '```\n'
+    )
+    make_skill(
+        tmp_path, 'ie-audit',
+        body='See [schema](references/telemetry-schema.md).\n',
+        files={'references/telemetry-schema.md': broken_schema},
+    )
+    found = violations(tmp_path)
+    assert {'cli-drift', 'schema-drift', 'config-drift'} <= found

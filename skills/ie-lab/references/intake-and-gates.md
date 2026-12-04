@@ -36,6 +36,8 @@ For **Formal Gear**, complete all 9 items in `<workspace>/studies/<YYYY-MM-DD>-<
 
 Gates are non-strict: discovering a data gap at G2 or a wrong boundary at G3 sends you back to update `charter.md`.
 
+In `assumptions.md`, classify every assumption explicitly as either **`Unconditional`** (grounded directly in observed/measured facts or mathematics) or **`Conditional-on-H`** (held tentatively under an adopted premise $H$ — `Hold`, never truth assertion `Asr`), and require downstream recommendations to name every `Conditional-on-H` premise they depend on.
+
 ## 4. `charter.md` Template
 
 ```markdown

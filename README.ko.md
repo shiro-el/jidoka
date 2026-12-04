@@ -15,14 +15,14 @@ Read this in [English](README.md).
 - **2단 기어 적응형 접수 및 게이트:**
   - *Light Gear:* 가벼운 진단·탐색 의뢰를 위한 1라운드 대화형 Intake.
   - *Formal Gear:* 아키텍처·워크플로 재설계, 비가역 변경(DB/인증/배포), 대규모 감사, 실험/보정 의뢰에 적용되는 3단 게이트(`G1 Define` → `G2 Measure/As-Is` → `G3 Assumptions Walk-through`)와 명시적 합의.
-- **4층 근거 계층:** `[measured]`(텔레메트리·git·CI), `[observed-in-repo]`(코드·설정·훅), `[user-reported]`, `[inferred]`/`[hypothesis]`. 텔레메트리 DB가 없어도 아키텍처·공정 연구를 진행할 수 있으며, 텔레메트리 수치 주장을 할 때만 라이브 MSA 검증을 강제합니다.
+- **근거 계층 (닫힌 6종 태그):** `[measured: <file>]`(아티팩트 인라인 결합 필수, 텔레메트리·git·CI), `[derived]`(측정값 기반 수식·솔버 도출), `[observed-in-repo]`(코드·설정·훅), `[user-reported]`, `[inferred]`/`[hypothesis]`. 텔레메트리 DB가 없어도 아키텍처·공정 연구를 진행할 수 있으며, 텔레메트리 수치 주장을 할 때만 라이브 MSA 증인(JSON)을 강제합니다.
 - **5개 내부 연구 트랙 (1-hop `references/`):**
   - `Diagnose` — 병목·재작업·결함 원인 진단, K1~K5, MAST 14모드 파레토, L1~L4 처방
-  - `Design` — Need→Req→TPM, 대안 ≥ 2, 범위 지정 DSM 중첩 분석, STPA/Bowtie, 3단계 위험 권한
+  - `Design` — Need→Req→TPM, 대안 ≥ 2, 범위 지정 DSM 중첩 분석, STPA/Bowtie, 3단계 위험 권한, $\mathcal{L}_{\text{struct}}$ Normal Form 정적 게이트 & Rice 행렬
   - `Validate` — G3 가정 검토, 주입 결함 Clopper-Pearson 보정, 쌍대 McNemar 리플레이, 군집 인지 DOE, SimPy CRN
   - `Monitor` — 지연 기반 종단 추이 감시, 모델 구성 전환 주석, 정확한 안전 경계 위반 목록, G1 재접수 트리거
   - `Instrument` — 텔레메트리 초기화, 과금·단가 설정, 운영 맥락 작성, 미지원 하네스 탐색
-- **직교 교차 경계 시스템 렌즈 (`references/boundary-systems.ko.md`):** 다중 실행 계 결합 연구 시 선택 트랙과 병행 로드 — `Flow / Sharing / Fit` 의존성 지도, 이중 시계 VSM PCE(`PCE_auto` + `hold_time_staleness`), 운영적 USL($\alpha$-세금 vs $\beta$-세금), 다중 제어기 프로세스 모델 불일치(STPA 매트릭스 + MAST `FM-4`), 비-스칼라 거래-보유 비용 프론티어.
+- **직교 교차 경계 시스템 렌즈 (`references/boundary-systems.md`):** 다중 실행 계 결합 연구 시 선택 트랙과 병행 로드 — `Flow / Sharing / Fit` 의존성 지도, 이중 시계 VSM PCE(`PCE_auto` + `hold_time_staleness`), 운영적 USL($\alpha$-세금 vs $\beta$-세금), 다중 제어기 프로세스 모델 불일치(STPA 매트릭스 + MAST `FM-4`), 비-스칼라 거래-보유 비용 프론티어.
 
 ### 2. 얇은 데이터 계층 CLI (`jidoka`)
 
@@ -37,7 +37,8 @@ Read this in [English](README.md).
 | `jidoka allocate` | OR-Tools(`--extra opt`) 기반 모델·교차 벤더 리뷰어 배분: 모드 A 배치 배정(CP-SAT) + 모드 B 리셋 구간별 페이싱(LP) |
 | `jidoka config` | 병합된 운영자 설정 및 정성적 맥락(`operator.md`, `context.md`) 검증·출력 |
 | `jidoka workspace` / `jidoka init` | 프로젝트 연구 워크스페이스 조회 또는 `--in-repo` 옵트인 |
-| `jidoka install-skills` / `validate-skills` | Agent Skills 설치(`~/.agents/skills`, `~/.claude/skills`) 및 계약 검증 |
+| `jidoka validate-study <dir>` | 스터디 디렉토리 무상태 계약 검증(`[measured: <file>]` 아티팩트 결합, 닫힌 6종 근거 태그, 텔레메트리 MSA 증인, Formal Gear 구조) |
+| `jidoka install-skills` / `validate-skills` | Agent Skills 설치(`~/.agents/skills`, `~/.claude/skills`) 및 정적 경계·심볼 패리티 검증 |
 
 ## 설치
 

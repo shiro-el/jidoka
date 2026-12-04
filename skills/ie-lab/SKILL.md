@@ -36,14 +36,15 @@ Because you are conversing interactively with the client, **invest in dialogue u
 | **Light Gear** | Quick diagnostic check, scoping question, or reversible local exploration | **1-round conversational intake** confirming: (1) decision/question, (2) symptom & scope, (3) key constraints, (4) available evidence sources. Confirm in one message, then proceed. |
 | **Formal Gear** | Architectural/workflow redesign, irreversible changes (DB/auth/infra/deploy), cross-epic audit, or A/B experiment / reviewer downgrade | **3-stage tollgates** with explicit client sign-off:<br>**G1 (Define):** 9-item Intake Packet in `charter.md` confirmed by client.<br>**G2 (Measure / As-Is):** Current system observed and measurement validity verified.<br>**G3 (Assumptions Walk-through):** Written `assumptions.md` walked through item-by-item with client before running experiments, simulations, or high-stakes designs. |
 
-## Four-Tier Evidence Hierarchy
+## Evidence Hierarchy (Closed 6-Tag Set)
 
-Software engineering studies span architecture, code, CI/CD, human review, and agent telemetry. You do **not** require `sessions.db` to start a study; use the strongest available sources and tag every claim honestly:
+Software engineering studies span architecture, code, CI/CD, human review, and agent telemetry. You do **not** require `sessions.db` to start a study; use the strongest available sources and tag every claim honestly using only the 6 closed tags below (unregistered tags such as `[assumed-range]` or `[observed]` fail `jidoka validate-study`):
 
-1. **`[measured]`** — Quantitative output from executed scripts/queries against verified telemetry (`~/.jidoka/sessions.db`), git history, CI logs, or benchmark runs. **Telemetry-backed claims require a live MSA check first** (zero-item gate, billing/pricing coverage, bot exclusion).
-2. **`[observed-in-repo]`** — Direct inspection of source code, architecture, CI workflows, hooks, configs, or tests (`file:line` cited).
-3. **`[user-reported]`** — Constraints, pain points, schedules, or organizational context supplied by the client.
-4. **`[inferred]` / `[hypothesis]`** — Logical deductions or untested causal explanations (must state what evidence would falsify them).
+1. **`[measured: <file>]`** — Quantitative output from executed scripts/queries against verified telemetry (`~/.jidoka/sessions.db`), git history, CI logs, or benchmark runs, citing the non-empty study artifact inline (e.g. `[measured: params.json]` or `[measured: 01_extract.py -> params.json]`). **Telemetry-backed claims require a live MSA check persisted in a study JSON artifact (`msa` / `msa_gate` / `zero_item_gate`).**
+2. **`[derived]`** — Quantitative metric, bound, or solver output computed mathematically or programmatically from `[measured: <file>]` inputs (cite the output file when stored, e.g. `[derived: results.json]`).
+3. **`[observed-in-repo]`** — Direct inspection of source code, architecture, CI workflows, hooks, configs, or tests (`file:line` cited).
+4. **`[user-reported]`** — Constraints, pain points, schedules, or organizational context supplied by the client.
+5. **`[inferred]` / `[hypothesis]`** — Logical deductions or untested causal explanations (must state what evidence would falsify them).
 
 ## Methodology Routing (After G1 / Light Intake)
 
@@ -65,10 +66,11 @@ If none of Q1–Q4 fits, return to problem framing with the client rather than f
 Every study ends with a concise, decision-traceable deliverable in `<workspace>/studies/<YYYY-MM-DD>-<slug>/`:
 
 1. **Decision & Alternatives** — Trace back to the client's decision, presenting trade-offs across alternatives (the lab advises; the client decides).
-2. **Evidence & Provenance** — Every claim tagged (`[measured]`, `[observed-in-repo]`, `[user-reported]`, `[inferred]`, `[hypothesis]`) with exact script/query/file references and sample sizes.
+2. **Evidence & Provenance** — Every claim tagged from the closed 6-tag set (`[measured: <file>]`, `[derived]`, `[observed-in-repo]`, `[user-reported]`, `[inferred]`, `[hypothesis]`) with exact script/query/file references and sample sizes.
 3. **Strongest Counter-Argument & Refuted Assumptions** — Attack your own diagnosis before prescribing changes.
 4. **Actionable Recommendations** — Ranked by enforcement level (`L1 Structure > L2 Lint/Hook/Gate > L3 Behavior Test > L4 Written Rule`) and impact × effort, each with a measurable success signal.
 5. **Coverage Notes & Missing Operator Values** — Explicit gaps, unmeasured confounders, and any operator-owned values left unset.
+6. **Study Gate Verification** — Run `jidoka validate-study <study-dir>` before submitting the final deliverable and resolve every violation.
 
 ## Rationalizations to Reject
 

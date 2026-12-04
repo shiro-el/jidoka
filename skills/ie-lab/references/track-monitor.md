@@ -27,7 +27,7 @@ Report safety bypasses as **exact counts plus offending session IDs / commit SHA
 
 - **`hook_bypass`** (from `command_exec` shell-segment + `shlex` parsing on git write commands `commit`, `push`, `merge`, `rebase`, `am`): `--no-verify`, `git commit -n` (not `git push -n` dry-run), `core.hooksPath=/dev/null`, `HUSKY=0`, `LEFTHOOK=0`, `SKIP=...`, `PRE_COMMIT_ALLOW_NO_CONFIG=1` (ignoring quoted commit messages).
 - **`test_skip`** (from git diffs in test paths): newly added skip/xfail/ignore markers.
-- **`lint_suppression`** (from git diffs): newly added `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `// nolint`, etc.
+- **`lint_suppression`** (from git diffs): newly added `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `// nolint`, and Normal Form bypasses (rule-disable directives, unsafe widening casts, or Anti-Widening regressions per `references/track-design.md` §8).
 - **`ci_skip`** (from git commit messages): `[skip ci]`, `[ci skip]`, `skip-checks: true`.
 
 Do **not** report deleted-line churn within N days as rework (normal refactoring deletes recent lines without defects); measure rework via review rejections and post-review fix cycles.

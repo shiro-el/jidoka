@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from jidoka import installer, skill_validator
+from jidoka import installer, skill_validator, study_validator
 from jidoka.config import context_locations, load_config, load_contexts
 from jidoka.errors import EXIT_CODE_HELP, ExitCode, GateError, JidokaError, LintError, StorageError, UsageError
 from jidoka.telemetry.base import SOURCE_NAMES, ms
@@ -87,6 +87,21 @@ def cmd_validate_skills(args: argparse.Namespace) -> dict:
         print(f'{v.path}: {v.rule}: {v.message}', file=sys.stderr)
     if report.violations:
         raise LintError(f'{len(report.violations)} skill contract violation(s)', result)
+    return result
+
+
+def cmd_validate_study(args: argparse.Namespace) -> dict:
+    study_dir = args.study_dir.expanduser()
+    if not study_dir.exists() or not study_dir.is_dir():
+        raise UsageError(f'{args.study_dir}: study directory not found')
+    report = study_validator.validate_study(study_dir)
+    result = report.as_json()
+    if not report.inspected_files:
+        raise GateError('zero markdown study artifacts inspected; refusing to pass an empty study', result)
+    for v in report.violations:
+        print(f'{v.path}: {v.rule}: {v.message}', file=sys.stderr)
+    if report.violations:
+        raise LintError(f'{len(report.violations)} study contract violation(s)', result)
     return result
 
 
@@ -658,6 +673,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--raw', type=Path, help='raw line store (default: <db dir>/raw.db)')
     p = add('validate-skills', cmd_validate_skills, 'validate Agent Skills directories and Claude plugin manifest')
     p.add_argument('paths', nargs='+', type=Path, help='skill directory, skills root, or repository root')
+    p = add(
+        'validate-study', cmd_validate_study,
+        'validate a study directory (artifact-bound [measured], closed evidence tags, MSA witness, Formal Gear)',
+    )
+    p.add_argument('study_dir', type=Path, help='path to a study directory (<workspace>/studies/<YYYY-MM-DD>-<slug>)')
     p = add(
         'install-skills', cmd_install_skills,
         'install jidoka Agent Skills into ~/.agents/skills and ~/.claude/skills',

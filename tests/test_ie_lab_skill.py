@@ -28,6 +28,5 @@ def test_ie_lab_passes_contract_and_links_all_references(cli):
     actual_refs = {
         f'references/{p.name}'
         for p in (IE_LAB_DIR / 'references').glob('*.md')
-        if not p.name.endswith('.ko.md')
     }
     assert linked_refs == actual_refs, f'linked refs {linked_refs} != actual refs {actual_refs}'

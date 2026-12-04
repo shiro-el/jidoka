@@ -16,6 +16,7 @@ All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overri
 - `jidoka netdata` — List charts and dimensions from the Netdata Agent at `127.0.0.1:19999`. Add `--chart <id>` to read a series.
 - `jidoka quota [--source claude|codex|agy] [--cached] [--no-store] [--calibrate]` — Probe live subscription quota remaining and reset windows from Claude (`stream-json` `get_usage`), Codex (`app-server` `account/rateLimits/read`), and Antigravity (`agy -p "/usage"`), store snapshots in `quota_snapshot`, and optionally estimate current-window burn rates.
 - `jidoka allocate --plan <path> [--mode auto|batch|pacing|both] [--live|--cached] [--reset-event TARGET=ISO]` — Solve Mode A batch assignment (CP-SAT) and/or Mode B multi-period reset-boundary pacing (GLOP LP, supporting announced extra resets) with optional `--extra opt` (`ortools`).
+- `jidoka validate-study <study-dir>` — Stateless validation of a study directory: verifies inline artifact grounding for `[measured: <file>]`, closed 6-tag evidence enum (`measured`, `derived`, `observed-in-repo`, `user-reported`, `inferred`, `hypothesis`), passing telemetry MSA witness JSON, and Formal Gear `assumptions.md` / excluded tracks.
 
 ### Netdata Host Metrics
 
@@ -39,12 +40,12 @@ Query the canonical views rather than raw vendor columns:
 - **`v_canonical_session_coverage`**: `session_id`, `root_session_id`, `source`, `pr_link_count`, `file_edit_count`, `compaction_count`.
 - **`v_canonical_work_item`**: `id`, `repo`, `repo_key`, `pr_number`, `item_kind` (`pr` if `pr_number > 0`, else `commit`), `diff_class` (`db`|`logic`|`mechanical`|`unknown`), `files`, `additions`, `deletions`, `merged_at`, `head_branch`, `head_sha`.
 - **`v_canonical_session_work_item`**: `session_id`, `work_item_id` (links sessions to work items via `pr_link` and `wait_interval`).
-- **`v_canonical_quota_latest`**: latest `quota_snapshot` per `(source, scope, window_id)` with `used_pct`, `remaining_pct`, `resets_at_ms`, `plan_type`, `reset_credits`.
-- **Base enrichment & action tables**: `work_item_file(work_item_id, path)`, `work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)`, `wait_interval(session_id, work_item_id, start_ms, end_ms, bucket)` (`ci`|`review`|`approval`|`dispatch`|`lock`|`unknown`; note `approval` waits are nested inside `v_canonical_turn_interval` and must not be added on top of turn wall time), `boundary_event(ts_ms, controller, event, resource_kind, resource_id, session_id, work_item_id, workdir, branch, pr_number, head_sha, wait_ms, outcome, reason)`, `verdict(work_item_id, reviewer_model, round, verdict, p_level)`, `defect_escape(work_item_id, detected_at, severity, source, discovery_delay_ms)`, `command_exec`, `action`, `compaction`, `pr_link`.
+- **`v_canonical_quota_latest`**: latest `quota_snapshot` per (`source`, `scope`, `window_id`) with `id`, `captured_at_ms`, `source`, `scope`, `window_id`, `kind`, `window_mins`, `used_pct`, `remaining_pct`, `resets_at_ms`, `plan_type`, `reset_credits`.
+- **Base enrichment & action tables**: `work_item`, `work_item_file(work_item_id, path)`, `work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)`, `wait_interval(session_id, work_item_id, start_ms, end_ms, bucket)` (`ci`|`review`|`approval`|`dispatch`|`lock`|`unknown`; note `approval` waits are nested inside `v_canonical_turn_interval` and must not be added on top of turn wall time), `boundary_event(ts_ms, controller, event, resource_kind, resource_id, session_id, work_item_id, workdir, branch, pr_number, head_sha, wait_ms, outcome, reason)`, `verdict(work_item_id, reviewer_model, round, verdict, p_level)`, `defect_escape(work_item_id, detected_at, severity, source, discovery_delay_ms)`, `quota_snapshot`, `command_exec`, `action`, `compaction`, `pr_link`.
 
 ## 3. Mandatory MSA Checks Before Trusting Telemetry
 
-Before citing any telemetry number in a study, run a quick Python/SQL MSA check on your locked scope and report the results:
+Before citing any telemetry number in a study, run a quick Python/SQL MSA check on your locked scope, persist the witness in a study JSON artifact (e.g. `"msa": {"zero_item_gate": "PASS", "sessions": ..., "bot_runs": 0}` so `jidoka validate-study` can verify it deterministically), and report the results:
 
 1. **Zero-item gate:** Verify `count(*) > 0` for the requested repo/time/root filter. Never report zero defects, zero cost, or zero waits from an empty filter.
 2. **Bot & notification hygiene:** Filter `is_bot = 0` for delivery studies (unless explicitly auditing bots) and count real human interventions using `is_human = 1`.
@@ -110,6 +111,12 @@ context_band = "<=200k"
 
 [quota."<subscription-model-id>"]
 weekly_quota_pct_per_1m = 0.0    # or per-bucket rates, not both
+
+[budgets]
+# Optional physical caps per resource dimension (never USD-scalarized).
+
+[gate_profiles]
+# Optional operator-defined gate profile defaults.
 
 [diff_classes]
 # Optional per-repo custom path globs evaluated against work_item_file.

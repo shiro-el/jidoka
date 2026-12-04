@@ -1,6 +1,9 @@
 import json
 import re
+import sqlite3
+import tomllib
 from dataclasses import asdict, dataclass
+from importlib import resources
 from pathlib import Path
 
 SKILL_FILE = 'SKILL.md'
@@ -9,9 +12,25 @@ MAX_NAME = 64
 MAX_DESCRIPTION = 1024
 MAX_COMPATIBILITY = 500
 ALLOWED_FIELDS = frozenset({'name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools'})
+SKILL_ADMIN_SUBCOMMANDS = frozenset({'install-skills', 'validate-skills'})
 NAME_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
-LINK_RE = re.compile(r'\[[^\]]*\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)')
-REF_DEF_RE = re.compile(r'^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)', re.M)
+LINK_RE = re.compile(r'\[[^\]]*\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)(?:\s*§(\d+))?')
+REF_DEF_RE = re.compile(r'^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?', re.M)
+INLINE_REF_RE = re.compile(
+    r'(?<![(/A-Za-z0-9_.-])'
+    r'(references/[A-Za-z0-9_.-]+\.md)'
+    r'(?:#([A-Za-z0-9_.-]+))?'
+    r'(?:`?\s*§(\d+))?'
+)
+HEADING_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*#*\s*$')
+SECTION_NUM_RE = re.compile(r'^(\d+)\.(?:\s|$)')
+FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+TOML_FENCE_RE = re.compile(r'```toml\s*\n(.*?)```', re.S)
+TOML_SECTION_RE = re.compile(r'^\s*\[([a-z_][a-z0-9_]*)(?:\.|\])', re.M)
+JIDOKA_BACKTICK_CMD_RE = re.compile(r'`jidoka\s+([a-z][a-z0-9-]+)(?:\s|`|$)')
+JIDOKA_SHELL_CMD_RE = re.compile(r'^\s*jidoka\s+([a-z][a-z0-9-]+)(?:\s|$)', re.M)
+SHELL_FENCE_RE = re.compile(r'```(?:sh|bash|shell)\s*\n(.*?)```', re.S)
+CANONICAL_VIEW_RE = re.compile(r'\b(v_canonical_[a-z0-9_]+)\b')
 TEXT_SUFFIXES = {'.md', '.txt', '.yaml', '.yml', '.json', '.toml', '.py', '.sh'}
 LOCAL_ROOTS = 'home|Users|opt|root|srv|mnt|var|tmp|etc|usr|private|Volumes|workspace|workspaces'
 PRICE_UNIT = r'(?:MTok|M(?![a-z])|1M|million|mil|K(?![a-z])|1K|thousand|k\s?tokens|tokens?)'
@@ -157,13 +176,176 @@ def split_frontmatter(text: str) -> tuple[dict, str] | None:
     return front, text[end + 4:]
 
 
-def local_links(text: str) -> list[str]:
-    out = []
-    for target in LINK_RE.findall(text) + REF_DEF_RE.findall(text):
-        target = target.split('#', 1)[0]
+def _strip_fenced_code(text: str) -> str:
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        m = FENCE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            if fence_char is None:
+                fence_char, fence_len = marker[0], len(marker)
+                out.append('')
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and line[m.end():].strip() == '':
+                fence_char, fence_len = None, 0
+                out.append('')
+                continue
+        out.append('' if fence_char is not None else line)
+    return '\n'.join(out)
+
+
+def _slugify_heading(raw_title: str) -> str:
+    title = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', raw_title)
+    title = title.replace('`', '').replace('*', '')
+    cleaned = re.sub(r'[^\w\s-]', '', title.lower()).strip()
+    return cleaned.replace(' ', '-')
+
+
+def heading_anchors_and_sections(text: str) -> tuple[set[str], set[int]]:
+    anchors: set[str] = set()
+    sections: set[int] = set()
+    counts: dict[str, int] = {}
+    for line in _strip_fenced_code(text).splitlines():
+        m = HEADING_RE.match(line)
+        if not m:
+            continue
+        title = m.group(2).strip()
+        slug = _slugify_heading(title)
+        if slug:
+            seen = counts.get(slug, 0)
+            counts[slug] = seen + 1
+            anchors.add(slug if seen == 0 else f'{slug}-{seen}')
+        sec = SECTION_NUM_RE.match(title)
+        if sec:
+            sections.add(int(sec.group(1)))
+    return anchors, sections
+
+
+def _split_target(raw_target: str) -> tuple[str, str | None]:
+    if '#' in raw_target:
+        path, anchor = raw_target.split('#', 1)
+        return path, anchor or None
+    return raw_target, None
+
+
+def local_link_targets(text: str) -> list[tuple[str, str | None, int | None]]:
+    out: list[tuple[str, str | None, int | None]] = []
+    prose = _strip_fenced_code(text)
+    for m in LINK_RE.finditer(prose):
+        raw_target, sec = m.group(1), m.group(2)
+        target, anchor = _split_target(raw_target)
         if target and not re.match(r'^[a-z][a-z0-9+.-]*:', target, re.I):
-            out.append(target)
+            out.append((target, anchor, int(sec) if sec else None))
+    for m in REF_DEF_RE.finditer(prose):
+        target, anchor = _split_target(m.group(1))
+        if target and not re.match(r'^[a-z][a-z0-9+.-]*:', target, re.I):
+            out.append((target, anchor, None))
     return out
+
+
+def local_links(text: str) -> list[str]:
+    return [target for target, _anchor, _sec in local_link_targets(text)]
+
+
+def inline_reference_mentions(text: str) -> list[tuple[str, str | None, int | None]]:
+    prose = _strip_fenced_code(text)
+    masked = LINK_RE.sub(' ', prose)
+    masked = REF_DEF_RE.sub(' ', masked)
+    out: list[tuple[str, str | None, int | None]] = []
+    for m in INLINE_REF_RE.finditer(masked):
+        target, anchor, sec = m.group(1), m.group(2), m.group(3)
+        out.append((target, anchor, int(sec) if sec else None))
+    return out
+
+
+def _registered_cli_subcommands() -> set[str]:
+    from jidoka.cli import build_parser
+
+    parser = build_parser()
+    action = next(a for a in parser._actions if a.dest == 'command')
+    return set(action.choices)
+
+
+def _canonical_sql_symbols() -> tuple[dict[str, list[str]], set[str]]:
+    telemetry_pkg = resources.files('jidoka.telemetry')
+    schema_sql = telemetry_pkg.joinpath('schema.sql').read_text(encoding='utf-8')
+    canonical_sql = telemetry_pkg.joinpath('canonical.sql').read_text(encoding='utf-8')
+    conn = sqlite3.connect(':memory:')
+    try:
+        conn.execute("ATTACH DATABASE ':memory:' AS raw")
+        conn.executescript(schema_sql)
+        base_tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        conn.executescript(canonical_sql)
+        after_tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        canonical_tables = after_tables - base_tables
+        views: dict[str, list[str]] = {}
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='view' AND name LIKE 'v_canonical_%' ORDER BY name"
+        ):
+            cols = [row[1] for row in conn.execute(f'PRAGMA table_info("{name}")')]
+            views[name] = cols
+        return views, canonical_tables
+    finally:
+        conn.close()
+
+
+def _default_config_sections() -> set[str]:
+    raw = resources.files('jidoka').joinpath('config.default.toml').read_text(encoding='utf-8')
+    return set(tomllib.loads(raw).keys())
+
+
+def _extract_jidoka_subcommands(text: str) -> set[str]:
+    found = set(JIDOKA_BACKTICK_CMD_RE.findall(text))
+    for blk in SHELL_FENCE_RE.findall(text):
+        found.update(JIDOKA_SHELL_CMD_RE.findall(blk))
+    return found
+
+
+def _check_telemetry_schema_parity(ts_path: Path, text: str, registered_cmds: set[str],
+                                   add) -> None:
+    expected_cmds = registered_cmds - SKILL_ADMIN_SUBCOMMANDS
+    doc_cmds = _extract_jidoka_subcommands(text)
+    for cmd in sorted(expected_cmds - doc_cmds):
+        add(ts_path, 'cli-drift', f'registered jidoka subcommand {cmd!r} is missing from telemetry-schema.md')
+
+    views, canonical_tables = _canonical_sql_symbols()
+    doc_views = set(CANONICAL_VIEW_RE.findall(text))
+    for view in sorted(set(views) - doc_views):
+        add(ts_path, 'schema-drift', f'canonical SQL view {view!r} is missing from telemetry-schema.md')
+    for view in sorted(doc_views - set(views)):
+        add(ts_path, 'schema-drift', f'documented view {view!r} does not exist in canonical.sql')
+
+    lines = text.splitlines()
+    for view, cols in sorted(views.items()):
+        bullet = next((ln for ln in lines if f'**`{view}`**' in ln), None)
+        if bullet is None:
+            continue
+        doc_cols = set(re.findall(r'`([a-z][a-z0-9_]*)`', bullet)) - {view}
+        missing_cols = [c for c in cols if c not in doc_cols]
+        if missing_cols:
+            add(
+                ts_path, 'schema-drift',
+                f'view {view!r} is missing documented column(s): {", ".join(missing_cols)}',
+            )
+
+    for table in sorted(canonical_tables):
+        if not re.search(rf'`{re.escape(table)}(?:\(|`)', text):
+            add(ts_path, 'schema-drift', f'canonical SQL table {table!r} is missing from telemetry-schema.md')
+
+    expected_sections = _default_config_sections()
+    doc_sections: set[str] = set()
+    for blk in TOML_FENCE_RE.findall(text):
+        doc_sections.update(TOML_SECTION_RE.findall(blk))
+    for sec in sorted(expected_sections - doc_sections):
+        add(ts_path, 'config-drift', f'config section [{sec}] from config.default.toml is missing')
+    for sec in sorted(doc_sections - expected_sections):
+        add(ts_path, 'config-drift', f'documented config section [{sec}] does not exist in config.default.toml')
 
 
 def _check_skill(skill_dir: Path) -> list[Violation]:
@@ -207,16 +389,69 @@ def _check_skill(skill_dir: Path) -> list[Violation]:
         add(skill_md, 'compatibility', f'compatibility exceeds {MAX_COMPATIBILITY} chars')
 
     root = skill_dir.resolve()
-    for target in local_links(body):
+    heading_cache: dict[Path, tuple[set[str], set[int]]] = {}
+
+    def get_headings(path: Path) -> tuple[set[str], set[int]]:
+        resolved = path.resolve()
+        if resolved not in heading_cache:
+            heading_cache[resolved] = heading_anchors_and_sections(resolved.read_text(errors='replace'))
+        return heading_cache[resolved]
+
+    def verify_anchor_and_section(src: Path, target: str, ref: Path,
+                                  anchor: str | None, sec: int | None) -> None:
+        if ref.suffix != '.md':
+            return
+        if anchor is None and sec is None:
+            return
+        anchors, sections = get_headings(ref)
+        if anchor is not None and anchor not in anchors:
+            add(src, 'missing-anchor', f'{target}#{anchor} does not match any heading in {target}')
+        if sec is not None and sec not in sections:
+            add(src, 'missing-section', f'{target} §{sec} does not match any numbered section heading in {target}')
+
+    linked_refs: set[Path] = set()
+    checked_depth: set[Path] = set()
+    for target, anchor, sec in local_link_targets(body):
         ref = (skill_dir / target).resolve()
         if not ref.is_relative_to(root):
             add(skill_md, 'reference', f'{target} points outside the skill directory')
         elif not ref.is_file():
             add(skill_md, 'reference', f'{target} does not exist')
-        elif ref.suffix == '.md':
-            for chained in local_links(ref.read_text(errors='replace')):
-                if (ref.parent / chained).resolve().suffix == '.md':
-                    add(ref, 'reference-depth', f'links to {chained}; references must be one level deep')
+        else:
+            linked_refs.add(ref)
+            verify_anchor_and_section(skill_md, target, ref, anchor, sec)
+            if ref.suffix == '.md' and ref not in checked_depth:
+                checked_depth.add(ref)
+                for chained in local_links(ref.read_text(errors='replace')):
+                    if (ref.parent / chained).resolve().suffix == '.md':
+                        add(ref, 'reference-depth', f'links to {chained}; references must be one level deep')
+
+    refs_dir = skill_dir / 'references'
+    if refs_dir.is_dir():
+        for ref_file in sorted(refs_dir.rglob('*.md')):
+            if ref_file.resolve() not in linked_refs:
+                rel = ref_file.relative_to(skill_dir).as_posix()
+                add(ref_file, 'orphan-ref', f'{rel} is not linked from {SKILL_FILE}')
+
+    registered_cmds = _registered_cli_subcommands()
+    md_files = sorted(p for p in skill_dir.rglob('*.md') if p.is_file())
+    for md_file in md_files:
+        md_text = md_file.read_text(errors='replace')
+        for target, anchor, sec in inline_reference_mentions(md_text):
+            ref = (skill_dir / target).resolve()
+            if not ref.is_relative_to(root):
+                add(md_file, 'missing-ref', f'{target} points outside the skill directory')
+            elif not ref.is_file():
+                add(md_file, 'missing-ref', f'{target} does not exist')
+            else:
+                verify_anchor_and_section(md_file, target, ref, anchor, sec)
+
+        for cmd in sorted(_extract_jidoka_subcommands(md_text) - registered_cmds):
+            add(md_file, 'cli-drift', f'unknown jidoka subcommand {cmd!r}')
+
+    ts_path = refs_dir / 'telemetry-schema.md'
+    if ts_path.is_file():
+        _check_telemetry_schema_parity(ts_path, ts_path.read_text(errors='replace'), registered_cmds, add)
 
     for f in sorted(p for p in skill_dir.rglob('*') if p.is_file() and p.suffix in TEXT_SUFFIXES):
         content = f.read_text(errors='replace')

@@ -15,10 +15,10 @@ Instead of locking agents into rigid analysis schemas or forcing them to run eve
 - **Adaptive Two-Gear Intake & Tollgates:**
   - *Light Gear:* 1-round conversational intake for quick checks and reversible explorations.
   - *Formal Gear:* 3-stage tollgates (`G1 Define` → `G2 Measure/As-Is` → `G3 Assumptions Walk-through`) with explicit client sign-off for architectural redesigns, irreversible changes, cross-epic audits, and experiments.
-- **Four-Tier Evidence Hierarchy:** `[measured]` (telemetry/git/CI), `[observed-in-repo]` (code/config/hooks), `[user-reported]`, and `[inferred]`/`[hypothesis]`. Telemetry is optional; live MSA checks are required whenever citing telemetry-backed numbers.
+- **Evidence Hierarchy (Closed 6-Tag Set):** `[measured: <file>]` (inline study artifact required, telemetry/git/CI), `[derived]` (computed from measured inputs), `[observed-in-repo]` (code/config/hooks), `[user-reported]`, and `[inferred]`/`[hypothesis]`. Telemetry is optional; live MSA witnesses (JSON) are required whenever citing telemetry-backed numbers.
 - **Five Internal Research Tracks (1-hop `references/`):**
   - `Diagnose` — root-cause bottleneck, rework, KPI (K1–K5), MAST 14-mode Pareto, and L1–L4 prescriptions
-  - `Design` — Need→Req→TPM, ≥ 2 alternatives, scoped DSM overlap, STPA/Bowtie, 3-tier risk authority
+  - `Design` — Need→Req→TPM, ≥ 2 alternatives, scoped DSM overlap, STPA/Bowtie, 3-tier risk authority, $\mathcal{L}_{\text{struct}}$ Normal Form structural gates & Rice matrix
   - `Validate` — G3 walk-through, seeded-defect Clopper-Pearson calibration, paired McNemar replay, cluster-aware DOE, SimPy CRN
   - `Monitor` — delay-justified longitudinal trends, model-mix shift annotations, exact safety-boundary violation lists, G1 re-intake triggers
   - `Instrument` — telemetry bootstrap, billing/pricing setup, operating context, unknown-harness discovery
@@ -37,7 +37,8 @@ The CLI handles only what is tedious and error-prone to re-implement per session
 | `jidoka allocate` | Optimize model & cross-vendor reviewer allocation via OR-Tools (`--extra opt`): Mode A batch CP-SAT + Mode B reset-boundary pacing LP |
 | `jidoka config` | Validate and print merged operator config + qualitative contexts (`operator.md`, `context.md`) |
 | `jidoka workspace` / `jidoka init` | Resolve or opt-in (`--in-repo`) the project study workspace |
-| `jidoka install-skills` / `validate-skills` | Install and validate Agent Skills (`~/.agents/skills`, `~/.claude/skills`) |
+| `jidoka validate-study <dir>` | Stateless study artifact validation (`[measured: <file>]` grounding, closed 6-tag evidence enum, telemetry MSA witness, Formal Gear structure) |
+| `jidoka install-skills` / `validate-skills` | Install and validate Agent Skills (`~/.agents/skills`, `~/.claude/skills`), including static reference and CLI/SQL/config symbol parity |
 
 ## Installation
 
