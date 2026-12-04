@@ -295,6 +295,27 @@ SYSTEM_NOTIFICATION_PREFIXES = (
     'Update on pull request #',
     '<SYSTEM_MESSAGE>',
     '<system_notification>',
+    '[T3 Code: scheduled task',
+    '[T3 Code: this message came through T3 Code',
+    'Context handoff (',
+    '<task-notification>',
+    '<system-reminder>',
+    '<local-command-caveat>',
+)
+
+PR_WATCH_PHRASES = (
+    'was merged',
+    'was closed',
+    'so T3 Code stopped watching',
+    'T3 Code is watching',
+    'conflicts with its base branch',
+)
+
+WORKER_BRIEF_MARKERS = (
+    'poteto-mode/worker.md',
+    'Write your result to a file whose last nonempty line is',
+    'harness/pstack/claude-code/agents/',
+    'harness/pstack/claude-code/skills/poteto-mode/',
 )
 
 
@@ -303,11 +324,29 @@ def is_system_notification_prompt(text: str | None) -> bool:
     if not text:
         return False
     stripped = text.lstrip()
-    return any(stripped.startswith(prefix) for prefix in SYSTEM_NOTIFICATION_PREFIXES)
+    if any(stripped.startswith(prefix) for prefix in SYSTEM_NOTIFICATION_PREFIXES):
+        return True
+    if stripped.startswith('Pull request #') and any(p in stripped for p in PR_WATCH_PHRASES):
+        return True
+    if stripped.startswith('PR #') and '(https://github.com/' in stripped:
+        return True
+    return False
 
 
 def _sys_notif_like_clause(col: str) -> str:
-    return ' OR '.join(f"ltrim({col}) LIKE '{p}%'" for p in SYSTEM_NOTIFICATION_PREFIXES)
+    prefixes = [f"ltrim({col}) LIKE '{p}%'" for p in SYSTEM_NOTIFICATION_PREFIXES]
+    pr_watch = (
+        f"(ltrim({col}) LIKE 'Pull request #%' AND ("
+        + ' OR '.join(f"{col} LIKE '%{p}%'" for p in PR_WATCH_PHRASES)
+        + '))'
+    )
+    pr_short = f"(ltrim({col}) LIKE 'PR #%' AND {col} LIKE '%(https://github.com/%')"
+    return ' OR '.join([*prefixes, pr_watch, pr_short])
+
+
+def _worker_brief_like_clause(col: str) -> str:
+    markers = ' OR '.join(f"{col} LIKE '%{m}%'" for m in WORKER_BRIEF_MARKERS)
+    return f"ltrim({col}) NOT LIKE '<command-message>%' AND ({markers})"
 
 
 POST_SQL = [
@@ -369,6 +408,25 @@ POST_SQL = [
          AND id IN (
            SELECT cb.message_id FROM content_block cb JOIN blob b ON b.id = cb.blob_id
            WHERE cb.idx = 0 AND cb.type = 'text' AND b.text LIKE '[T3 Code: the agent in T3 thread %'
+         )''',
+    # Hive-chat (<hc ...>) inter-agent messages (raw or wrapped in <pasted_content>) are peer prompts
+    '''UPDATE message SET origin = 'peer'
+       WHERE kind = 'prompt' AND coalesce(origin, 'human') IN ('human', 'sdk')
+         AND id IN (
+           SELECT cb.message_id FROM content_block cb JOIN blob b ON b.id = cb.blob_id
+           WHERE cb.idx = 0 AND cb.type = 'text'
+             AND (
+               ltrim(b.text) LIKE '<hc %'
+               OR ltrim(b.text) LIKE '<hc>%'
+               OR (ltrim(b.text) LIKE '<pasted_content %' AND (b.text LIKE '%<hc %' OR b.text LIKE '%<hc>%'))
+             )
+         )''',
+    # CLI-spawned pstack/swarm worker briefs are parent_agent prompts, never human input
+    f'''UPDATE message SET origin = 'parent_agent'
+       WHERE kind = 'prompt' AND coalesce(origin, 'human') IN ('human', 'sdk')
+         AND id IN (
+           SELECT cb.message_id FROM content_block cb JOIN blob b ON b.id = cb.blob_id
+           WHERE cb.idx = 0 AND cb.type = 'text' AND ({_worker_brief_like_clause('b.text')})
          )''',
     '''UPDATE turn SET trigger = (
          SELECT m.origin FROM message m

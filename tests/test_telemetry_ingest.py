@@ -16,6 +16,7 @@ from support.telemetry import (
     claude_reply,
     codex_parent_records,
     codex_path,
+    with_session,
     write_jsonl,
 )
 
@@ -189,3 +190,46 @@ def test_ingest_if_idle_skips_when_locked_and_path_reports_last_sync(cli):
             assert skipped['skipped'] == 'locked'
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def test_automated_prompts_do_not_contaminate_human_triggers(cli):
+    """Catches T3 notifications, PR watches, hive-chat <hc> messages, and CLI worker briefs being tagged as human."""
+    sid = '11111111-1111-4000-8000-000000000042'
+    prompts = [
+        # Automated: system_notification
+        ('u1', 'p1', '[T3 Code: scheduled task "Nightly check" fired at 03:00]', 'system_notification'),
+        ('u2', 'p2', '[T3 Code: this message came through T3 Code worktree handoff]', 'system_notification'),
+        ('u3', 'p3', 'Context handoff (from prior thread)\nSummary here', 'system_notification'),
+        ('u4', 'p4', 'Pull request #1810 was merged into develop, so T3 Code stopped watching it.', 'system_notification'),
+        ('u5', 'p5', 'PR #1811 (https://github.com/Sopodam/sopodam-web/pull/1811) conflicts with its base branch.', 'system_notification'),
+        ('u6', 'p6', '<task-notification><task-id>abc</task-id></task-notification>', 'system_notification'),
+        # Automated: peer (<hc> raw and wrapped in <pasted_content>)
+        ('u7', 'p7', '<hc from="t14ff coordinator">verdict clean at abc123</hc>', 'peer'),
+        ('u8', 'p8', '<pasted_content id="09bc">\n<hc from="t13yw sov-coordinator">Coordinator: base fixed.</hc>\n</pasted_content>', 'peer'),
+        # Automated: parent_agent (CLI-spawned worker briefs)
+        ('u9', 'p9', '/home/shiro/pstack/skills/poteto-mode/worker.md — Read your brief and execute.', 'parent_agent'),
+        ('u10', 'p10', 'Read your slice.\nWrite your result to a file whose last nonempty line is DONE.', 'parent_agent'),
+        # Genuine human prompts that MUST remain human
+        ('u11', 'p11', '진행상황 어떻게 되나요?', 'human'),
+        ('u12', 'p12', '<command-message>pstack:interrogate</command-message>\n<command-name>/pstack:interrogate</command-name>\n<command-args>~/.claude/state/pstack/store/x</command-args>', 'human'),
+        ('u13', 'p13', '[Request interrupted by user]', 'human'),
+        ('u14', 'p14', '<pasted_content id="af42">\n지금 흐름 (유료 주문) 확인해봐요\n</pasted_content>', 'human'),
+    ]
+    records = []
+    parent_uuid = None
+    for idx, (uid, pid, text, _expected) in enumerate(prompts):
+        t = T0 + idx * 10_000
+        records.append(claude_prompt(uid, parent_uuid, pid, t, text))
+        aid = f'a{idx + 1}'
+        records.append(claude_reply(aid, uid, f'msg_{idx + 1}', t + 1000, [{'type': 'text', 'text': 'ok'}],
+                                    {'input_tokens': 1, 'output_tokens': 1}))
+        parent_uuid = aid
+    write_jsonl(claude_path(cli.home, sid), with_session(records, sid))
+    cli.ok('ingest')
+
+    db = sessions_db(cli)
+    got = dict(query(db, '''SELECT m.external_id, coalesce(t.trigger, 'human')
+                            FROM turn t JOIN message m ON m.turn_id = t.id AND m.kind = 'prompt'
+                            ORDER BY m.event_id'''))
+    for uid, _pid, _text, expected in prompts:
+        assert got[uid] == expected, f'{uid}: expected trigger={expected!r}, got {got[uid]!r}'
