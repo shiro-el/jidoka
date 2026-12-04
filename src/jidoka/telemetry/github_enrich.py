@@ -8,6 +8,7 @@ from jidoka.telemetry.db import DB
 from jidoka.telemetry.git_enrich import classify_diff
 
 GITHUB_URL_REPO_RE = re.compile(r'github\.com[:/]([^/]+/[^/]+?)(?:\.git)?(?:/|$)', re.IGNORECASE)
+_SHARED_BRANCHES = frozenset({'main', 'master', 'develop', 'head'})
 
 VERDICT_MAP = {
     'APPROVED': 'PASS',
@@ -77,10 +78,22 @@ def _ensure_work_item(db: DB, repo: str, pr_number: int) -> int:
     return db.one('SELECT id FROM work_item WHERE repo = ? AND pr_number = ?', (repo, pr_number))
 
 
-def _resolve_session_for_pr(db: DB, repo: str, pr_number: int) -> int | None:
+def _clean_opt_str(value: object) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return None
+
+
+def _repo_match_keys(repo: str) -> tuple[str, str]:
     rk = canonical_repo_key(repo)
+    short = rk.rsplit('/', 1)[-1] if '/' in rk else rk
+    return rk, short
+
+
+def _resolve_session_for_pr(db: DB, repo: str, pr_number: int) -> int | None:
+    rk, short = _repo_match_keys(repo)
     if '/' in rk:
-        short = rk.rsplit('/', 1)[-1]
         return db.one(
             '''SELECT session_id FROM pr_link
                WHERE number = ? AND (lower(repo) = ? OR lower(repo) = ?)
@@ -93,6 +106,160 @@ def _resolve_session_for_pr(db: DB, repo: str, pr_number: int) -> int | None:
            ORDER BY CASE WHEN lower(repo) = ? THEN 0 ELSE 1 END, ts DESC LIMIT 1''',
         (pr_number, rk, rk, rk),
     )
+
+
+def _resolve_session_for_branch(db: DB, repo: str, branch: str | None, ts_ms: int | None) -> int | None:
+    """Resolve the session most likely owning a non-shared branch around ts_ms."""
+    cleaned = _clean_opt_str(branch)
+    if not cleaned or cleaned.lower() in _SHARED_BRANCHES:
+        return None
+    rk, short = _repo_match_keys(repo)
+    if rk == 'unknown':
+        rows = db.x(
+            '''SELECT s.id, s.started_at, s.ended_at
+               FROM session s
+               WHERE s.git_branch = ?
+               ORDER BY coalesce(s.started_at, 0) DESC, s.id DESC''',
+            (cleaned,),
+        ).fetchall()
+    else:
+        rows = db.x(
+            '''SELECT s.id, s.started_at, s.ended_at
+               FROM session s
+               LEFT JOIN workdir w ON w.id = s.workdir_id
+               LEFT JOIN repo r ON r.id = w.repo_id
+               WHERE s.git_branch = ?
+                 AND (
+                   lower(coalesce(r.name, '')) = ?
+                   OR lower(coalesce(r.key, '')) LIKE '%' || ? || '%'
+                   OR lower(coalesce(r.remote_url, '')) LIKE '%' || ? || '%'
+                 )
+               ORDER BY coalesce(s.started_at, 0) DESC, s.id DESC''',
+            (cleaned, short, rk, rk),
+        ).fetchall()
+    if not rows:
+        return None
+    if ts_ms is None:
+        return int(rows[0][0])
+
+    best_overlap: tuple[int, int] | None = None
+    best_near: tuple[int, int] | None = None
+    for sid, started, ended in rows:
+        if started is None:
+            continue
+        end_bound = (ended if ended is not None else started) + 3_600_000
+        if started - 300_000 <= ts_ms <= end_bound:
+            dist = abs(ts_ms - started)
+            if best_overlap is None or dist < best_overlap[0]:
+                best_overlap = (dist, int(sid))
+        elif started <= ts_ms + 300_000 and ts_ms - started <= 86_400_000:
+            dist = abs(ts_ms - started)
+            if best_near is None or dist < best_near[0]:
+                best_near = (dist, int(sid))
+    if best_overlap is not None:
+        return best_overlap[1]
+    if best_near is not None:
+        return best_near[1]
+    return None
+
+
+def _resolve_work_item_for_run(
+    db: DB,
+    repo: str,
+    *,
+    pr_num: int | None,
+    head_sha: str | None,
+    head_branch: str | None,
+    ts_ms: int | None,
+) -> tuple[int | None, int | None]:
+    """Resolve (work_item_id, pr_number) via PR number -> head_sha -> non-shared head_branch."""
+    if pr_num is not None:
+        return _ensure_work_item(db, repo, pr_num), pr_num
+
+    rk, short = _repo_match_keys(repo)
+    sha = _clean_opt_str(head_sha)
+    if sha:
+        row = db.x(
+            '''SELECT id, pr_number FROM work_item
+               WHERE head_sha = ?
+                 AND (lower(coalesce(repo_key, repo)) = ? OR lower(coalesce(repo_key, repo)) = ?)
+               ORDER BY CASE WHEN pr_number > 0 THEN 0 ELSE 1 END, id DESC LIMIT 1''',
+            (sha, rk, short),
+        ).fetchone()
+        if row is None:
+            row = db.x(
+                '''SELECT w.id, w.pr_number
+                   FROM work_item_commit wic
+                   JOIN work_item w ON w.id = wic.work_item_id
+                   WHERE wic.sha = ?
+                     AND (lower(wic.repo_key) = ? OR lower(wic.repo_key) = ?)
+                   ORDER BY CASE WHEN w.pr_number > 0 THEN 0 ELSE 1 END, w.id DESC LIMIT 1''',
+                (sha, rk, short),
+            ).fetchone()
+        if row is not None:
+            wid, resolved_pr = int(row[0]), int(row[1])
+            return wid, (resolved_pr if resolved_pr > 0 else None)
+
+    branch = _clean_opt_str(head_branch)
+    if branch and branch.lower() not in _SHARED_BRANCHES:
+        candidates = db.x(
+            '''SELECT id, pr_number, merged_at FROM work_item
+               WHERE pr_number > 0
+                 AND head_branch = ?
+                 AND (lower(coalesce(repo_key, repo)) = ? OR lower(coalesce(repo_key, repo)) = ?)
+               ORDER BY id DESC''',
+            (branch, rk, short),
+        ).fetchall()
+        if candidates:
+            if ts_ms is None or len(candidates) == 1:
+                return int(candidates[0][0]), int(candidates[0][1])
+
+            def _branch_rank(row: tuple) -> tuple[int, int, int]:
+                wid, _, merged_at = row
+                if merged_at is None:
+                    return (0, 0, -int(wid))
+                # Prefer PRs merged at or after the CI run (allowing 5m clock/hook grace)
+                after = 0 if merged_at >= ts_ms - 300_000 else 1
+                return (after, abs(int(merged_at) - ts_ms), -int(wid))
+
+            best = min(candidates, key=_branch_rank)
+            return int(best[0]), int(best[1])
+
+    return None, None
+
+
+def backfill_ci_wait_links(
+    db: DB,
+    repo: str,
+    run_id: str,
+    *,
+    pr_num: int | None = None,
+    head_sha: str | None = None,
+    head_branch: str | None = None,
+    ts_ms: int | None = None,
+) -> int:
+    """Backfill missing work_item_id/session_id on existing gh-job wait intervals for a cached run."""
+    work_item_id, resolved_pr = _resolve_work_item_for_run(
+        db, repo, pr_num=pr_num, head_sha=head_sha, head_branch=head_branch, ts_ms=ts_ms,
+    )
+    session_id = _resolve_session_for_pr(db, repo, resolved_pr) if resolved_pr is not None else None
+    if session_id is None:
+        session_id = _resolve_session_for_branch(db, repo, head_branch, ts_ms)
+    if work_item_id is None and session_id is None:
+        return 0
+    cur = db.x(
+        '''UPDATE wait_interval
+           SET work_item_id = coalesce(work_item_id, ?),
+               session_id   = coalesce(session_id, ?)
+           WHERE external_id LIKE ?
+             AND bucket = 'ci'
+             AND (
+               (work_item_id IS NULL AND ? IS NOT NULL)
+               OR (session_id IS NULL AND ? IS NOT NULL)
+             )''',
+        (work_item_id, session_id, f'gh-job:{run_id}:%', work_item_id, session_id),
+    )
+    return int(cur.rowcount or 0)
 
 
 def _upsert_wait_interval(
@@ -195,7 +362,10 @@ def ingest_github_jobs_data(
     ignored_workflow_run_ts = 0
     per_attempt: list[dict] = []
 
-    grouped: dict[tuple[str, str, str], list[tuple[dict, str, int | None, int | None, str]]] = {}
+    grouped: dict[
+        tuple[str, str, str],
+        list[tuple[dict, str, int | None, int | None, str, str | None, str | None]],
+    ] = {}
 
     for env in envelopes:
         wf_run = _as_dict(env.get('workflow_run'))
@@ -216,6 +386,8 @@ def ingest_github_jobs_data(
             if first_pr.get('number') is not None:
                 env_pr = _parse_int(first_pr['number'], 'workflow_run.pull_requests[0].number', source)
         env_session_id = _parse_optional_int(env.get('session_id'), 'session_id', source)
+        env_head_branch = _clean_opt_str(env.get('head_branch') or wf_run.get('head_branch'))
+        env_head_sha = _clean_opt_str(env.get('head_sha') or wf_run.get('head_sha'))
 
         for idx, job in enumerate(env.get('jobs', [])):
             if not isinstance(job, dict):
@@ -237,13 +409,17 @@ def ingest_github_jobs_data(
                 if job.get('session_id') is not None
                 else env_session_id
             )
-            grouped.setdefault((repo, run_id, name), []).append((job, repo, pr_num, session_id, run_id))
+            head_branch = _clean_opt_str(job.get('head_branch')) or env_head_branch
+            head_sha = _clean_opt_str(job.get('head_sha')) or env_head_sha
+            grouped.setdefault((repo, run_id, name), []).append(
+                (job, repo, pr_num, session_id, run_id, head_branch, head_sha)
+            )
 
     db.begin()
     try:
         for (_, _, job_name), items in grouped.items():
             parsed_items = []
-            for seq, (job, repo, pr_num, session_id, rid) in enumerate(items):
+            for seq, (job, repo, pr_num, session_id, rid, head_branch, head_sha) in enumerate(items):
                 attempt = (
                     _parse_int(job['run_attempt'], f'job({job_name}).run_attempt', source)
                     if job.get('run_attempt') is not None
@@ -252,7 +428,8 @@ def ingest_github_jobs_data(
                 raw_jid = job.get('id')
                 sort_jid = _parse_int(raw_jid, f'job({job_name}).id', source) if raw_jid is not None else 0
                 parsed_items.append((
-                    attempt, ms(job.get('created_at')) or 0, sort_jid, job, repo, pr_num, session_id, rid
+                    attempt, ms(job.get('created_at')) or 0, sort_jid,
+                    job, repo, pr_num, session_id, rid, head_branch, head_sha,
                 ))
 
             parsed_items.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -260,15 +437,27 @@ def ingest_github_jobs_data(
             prev_created: int | None = None
             prev_attempt: int | None = None
 
-            for idx, (attempt, _, _, job, repo, pr_num, session_id, rid) in enumerate(parsed_items):
+            for idx, (
+                attempt, _, _, job, repo, pr_num, session_id, rid, head_branch, head_sha
+            ) in enumerate(parsed_items):
                 job_id = str(job.get('id') if job.get('id') is not None else f'{job_name}-{idx + 1}')
                 created_ms = ms(job.get('created_at'))
                 started_ms = ms(job.get('started_at'))
                 completed_ms = ms(job.get('completed_at'))
+                ref_ts = created_ms or started_ms or completed_ms
 
-                work_item_id = _ensure_work_item(db, repo, pr_num) if pr_num is not None else None
-                if session_id is None and pr_num is not None:
-                    session_id = _resolve_session_for_pr(db, repo, pr_num)
+                work_item_id, resolved_pr = _resolve_work_item_for_run(
+                    db,
+                    repo,
+                    pr_num=pr_num,
+                    head_sha=head_sha,
+                    head_branch=head_branch,
+                    ts_ms=ref_ts,
+                )
+                if session_id is None and resolved_pr is not None:
+                    session_id = _resolve_session_for_pr(db, repo, resolved_pr)
+                if session_id is None:
+                    session_id = _resolve_session_for_branch(db, repo, head_branch, ref_ts)
 
                 slug = _job_slug(job_name)
                 if idx == 0 and attempt > 1:
@@ -469,19 +658,27 @@ def ingest_github_prs_data(
                 else created_at
             )
 
+            head_branch = _clean_opt_str(pr.get('headRefName') or pr.get('head_branch'))
+            head_sha = _clean_opt_str(pr.get('headRefOid') or pr.get('head_sha'))
+
             repo_key = canonical_repo_key(repo)
             db.x(
-                '''INSERT INTO work_item(repo, repo_key, pr_number, diff_class, files, additions, deletions, merged_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                '''INSERT INTO work_item(
+                     repo, repo_key, pr_number, diff_class, files, additions, deletions, merged_at,
+                     head_branch, head_sha
+                   )
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(repo, pr_number) DO UPDATE SET
-                     repo_key   = excluded.repo_key,
-                     diff_class = CASE WHEN excluded.diff_class <> 'unknown' THEN excluded.diff_class
-                                       ELSE work_item.diff_class END,
-                     files      = coalesce(excluded.files, work_item.files),
-                     additions  = coalesce(excluded.additions, work_item.additions),
-                     deletions  = coalesce(excluded.deletions, work_item.deletions),
-                     merged_at  = coalesce(excluded.merged_at, work_item.merged_at)''',
-                (repo, repo_key, pr_number, diff_class, files, additions, deletions, merged_at),
+                     repo_key    = excluded.repo_key,
+                     diff_class  = CASE WHEN excluded.diff_class <> 'unknown' THEN excluded.diff_class
+                                        ELSE work_item.diff_class END,
+                     files       = coalesce(excluded.files, work_item.files),
+                     additions   = coalesce(excluded.additions, work_item.additions),
+                     deletions   = coalesce(excluded.deletions, work_item.deletions),
+                     merged_at   = coalesce(excluded.merged_at, work_item.merged_at),
+                     head_branch = coalesce(excluded.head_branch, work_item.head_branch),
+                     head_sha    = coalesce(excluded.head_sha, work_item.head_sha)''',
+                (repo, repo_key, pr_number, diff_class, files, additions, deletions, merged_at, head_branch, head_sha),
             )
             wid = db.one('SELECT id FROM work_item WHERE repo = ? AND pr_number = ?', (repo, pr_number))
             if isinstance(pr.get('files'), list):
@@ -495,6 +692,8 @@ def ingest_github_prs_data(
             session_id = _parse_optional_int(pr.get('session_id'), f'prs[{pr_idx}].session_id', source)
             if session_id is None:
                 session_id = _resolve_session_for_pr(db, repo, pr_number)
+            if session_id is None:
+                session_id = _resolve_session_for_branch(db, repo, head_branch, review_start_ts or merged_at)
 
             reviews = pr.get('reviews')
             if reviews is not None and not isinstance(reviews, list):

@@ -2,15 +2,17 @@
 -- Base tables below are filled by enrichment (git/GitHub, ledger); ingest never writes them.
 
 CREATE TABLE IF NOT EXISTS work_item (
-  id         INTEGER PRIMARY KEY,
-  repo       TEXT NOT NULL,
-  repo_key   TEXT,
-  pr_number  INTEGER NOT NULL,
-  diff_class TEXT NOT NULL DEFAULT 'unknown' CHECK (diff_class IN ('db', 'logic', 'mechanical', 'unknown')),
-  files      INTEGER,
-  additions  INTEGER,
-  deletions  INTEGER,
-  merged_at  INTEGER,
+  id          INTEGER PRIMARY KEY,
+  repo        TEXT NOT NULL,
+  repo_key    TEXT,
+  pr_number   INTEGER NOT NULL,
+  diff_class  TEXT NOT NULL DEFAULT 'unknown' CHECK (diff_class IN ('db', 'logic', 'mechanical', 'unknown')),
+  files       INTEGER,
+  additions   INTEGER,
+  deletions   INTEGER,
+  merged_at   INTEGER,
+  head_branch TEXT,
+  head_sha    TEXT,
   UNIQUE (repo, pr_number)
 );
 
@@ -66,11 +68,36 @@ CREATE TABLE IF NOT EXISTS defect_escape (
   UNIQUE (work_item_id, source, detected_at)
 );
 
-CREATE INDEX IF NOT EXISTS ix_wic_work_item  ON work_item_commit(work_item_id);
-CREATE INDEX IF NOT EXISTS ix_wait_session   ON wait_interval(session_id, start_ms);
-CREATE INDEX IF NOT EXISTS ix_wait_item      ON wait_interval(work_item_id);
-CREATE INDEX IF NOT EXISTS ix_verdict_item   ON verdict(work_item_id);
-CREATE INDEX IF NOT EXISTS ix_escape_item    ON defect_escape(work_item_id);
+CREATE TABLE IF NOT EXISTS boundary_event (
+  id            INTEGER PRIMARY KEY,
+  external_id   TEXT NOT NULL UNIQUE,
+  ts_ms         INTEGER NOT NULL,
+  controller    TEXT NOT NULL,
+  event         TEXT NOT NULL,
+  resource_kind TEXT NOT NULL,
+  resource_id   TEXT NOT NULL,
+  session_id    INTEGER REFERENCES session(id),
+  work_item_id  INTEGER REFERENCES work_item(id),
+  workdir       TEXT,
+  branch        TEXT,
+  pr_number     INTEGER,
+  head_sha      TEXT,
+  wait_ms       INTEGER,
+  outcome       TEXT,
+  reason        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_wi_repo_branch      ON work_item(repo_key, head_branch);
+CREATE INDEX IF NOT EXISTS ix_wi_repo_sha         ON work_item(repo_key, head_sha);
+CREATE INDEX IF NOT EXISTS ix_wic_work_item       ON work_item_commit(work_item_id);
+CREATE INDEX IF NOT EXISTS ix_wait_session        ON wait_interval(session_id, start_ms);
+CREATE INDEX IF NOT EXISTS ix_wait_item           ON wait_interval(work_item_id);
+CREATE INDEX IF NOT EXISTS ix_verdict_item        ON verdict(work_item_id);
+CREATE INDEX IF NOT EXISTS ix_escape_item         ON defect_escape(work_item_id);
+CREATE INDEX IF NOT EXISTS ix_boundary_ts         ON boundary_event(ts_ms);
+CREATE INDEX IF NOT EXISTS ix_boundary_controller ON boundary_event(controller, event);
+CREATE INDEX IF NOT EXISTS ix_boundary_session    ON boundary_event(session_id);
+CREATE INDEX IF NOT EXISTS ix_boundary_item       ON boundary_event(work_item_id);
 
 DROP VIEW IF EXISTS v_canonical_run;
 CREATE VIEW v_canonical_run AS
@@ -152,7 +179,8 @@ CREATE VIEW v_canonical_work_item AS
 SELECT id, repo, coalesce(repo_key, lower(trim(repo, '/'))) AS repo_key,
        pr_number,
        CASE WHEN pr_number > 0 THEN 'pr' ELSE 'commit' END AS item_kind,
-       diff_class, files, additions, deletions, merged_at
+       diff_class, files, additions, deletions, merged_at,
+       head_branch, head_sha
 FROM work_item;
 
 DROP VIEW IF EXISTS v_canonical_session_work_item;

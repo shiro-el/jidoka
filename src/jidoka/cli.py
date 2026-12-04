@@ -13,6 +13,7 @@ from jidoka import installer, skill_validator
 from jidoka.config import context_locations, load_config, load_contexts
 from jidoka.errors import EXIT_CODE_HELP, ExitCode, GateError, JidokaError, LintError, StorageError, UsageError
 from jidoka.telemetry.base import SOURCE_NAMES, ms
+from jidoka.telemetry.boundary_enrich import ingest_boundary_events
 from jidoka.telemetry.db import DATABASES, DB, data_dir, db_path
 from jidoka.telemetry.git_enrich import discover_local_git_repos, ingest_git
 from jidoka.telemetry.github_enrich import ingest_github_jobs, ingest_github_prs
@@ -126,6 +127,7 @@ def ingest(args: argparse.Namespace) -> dict:
     git_paths = getattr(args, 'git', []) or []
     gh_jobs_paths = getattr(args, 'github_jobs', []) or []
     gh_prs_paths = getattr(args, 'github_prs', []) or []
+    boundary_paths = getattr(args, 'boundary_events', []) or []
     gh_repos_arg = getattr(args, 'github_repo', []) or []
     gh_explicit = bool(getattr(args, 'github', False) or gh_repos_arg)
     no_git = bool(getattr(args, 'no_git', False))
@@ -135,10 +137,16 @@ def ingest(args: argparse.Namespace) -> dict:
     if gh_explicit and no_github:
         raise UsageError('cannot combine --github/--github-repo with --no-github')
 
-    has_explicit_enrichment = bool(git_paths or gh_jobs_paths or gh_prs_paths or gh_explicit)
+    has_explicit_enrichment = bool(git_paths or gh_jobs_paths or gh_prs_paths or boundary_paths or gh_explicit)
     run_logs = not has_explicit_enrichment or bool(
         getattr(args, 'with_logs', False)
         or args.full or args.extra_root or args.t3_db or args.bot_marker or args.recompute_bots or args.limit
+    )
+
+    configured_boundary_paths = (
+        [Path(os.path.expanduser(p)) for p in cfg.boundary_files]
+        if (run_logs and not boundary_paths)
+        else []
     )
 
     github_targets: list[str] = []
@@ -162,7 +170,10 @@ def ingest(args: argparse.Namespace) -> dict:
             result = run_ingest(settings) if run_logs else {'db': str(settings.db), 'raw': str(settings.raw)}
             result['logs_ingested'] = run_logs
 
-            needs_db = bool(git_paths or gh_jobs_paths or gh_prs_paths or run_auto_git or github_targets)
+            needs_db = bool(
+                git_paths or gh_jobs_paths or gh_prs_paths or boundary_paths
+                or configured_boundary_paths or run_auto_git or github_targets
+            )
             if not needs_db:
                 return result
 
@@ -209,6 +220,7 @@ def ingest(args: argparse.Namespace) -> dict:
                                     slug,
                                     lookback_days=cfg.github_lookback_days,
                                     overlap_days=cfg.github_overlap_days,
+                                    max_runs=cfg.github_max_runs,
                                 )
                             )
                         except GitHubSyncError as e:
@@ -218,6 +230,25 @@ def ingest(args: argparse.Namespace) -> dict:
                         enrichment['github'] = gh_results
                     if gh_errors:
                         enrichment['github_errors'] = gh_errors
+                if boundary_paths:
+                    enrichment['boundary_events'] = [
+                        ingest_boundary_events(db, p, default_repo=default_repo) for p in boundary_paths
+                    ]
+                elif configured_boundary_paths:
+                    be_results: list[dict] = []
+                    be_errors: list[dict] = []
+                    for bp in configured_boundary_paths:
+                        if not bp.is_file():
+                            continue
+                        try:
+                            be_results.append(ingest_boundary_events(db, bp, default_repo=default_repo))
+                        except (JidokaError, OSError) as e:
+                            print(f'jidoka: boundary events skipped {bp}: {e}', file=sys.stderr)
+                            be_errors.append({'path': str(bp), 'error': str(e)})
+                    if be_results:
+                        enrichment['boundary_events'] = be_results
+                    if be_errors:
+                        enrichment['boundary_errors'] = be_errors
                 result['session_count_in_db'] = int(db.one('SELECT count(*) FROM session') or 0)
             finally:
                 db.c.close()
@@ -574,6 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help='enrich CI wait_interval from GitHub Actions ?filter=all Jobs JSON')
     p.add_argument('--github-prs', action='append', default=[], type=Path, metavar='PATH',
                    help='enrich work_item and verdict from GitHub PR JSON')
+    p.add_argument('--boundary-events', action='append', default=[], type=Path, metavar='PATH',
+                   help='enrich boundary_event and wait_interval(bucket=lock) from append-only boundary JSONL')
     add('path', cmd_path, 'print the jidoka home and telemetry database paths')
     p = add('sql', cmd_sql, 'run a read-only SQL query against sessions.db')
     p.add_argument('query', help='SQL query to execute in read-only mode')

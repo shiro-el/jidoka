@@ -13,6 +13,8 @@ SCHEMA_FILES = ('schema.sql', 'canonical.sql')
 ADDED_COLUMNS = (
     ('session', 't3_thread_id', 'TEXT'),
     ('work_item', 'repo_key', 'TEXT'),
+    ('work_item', 'head_branch', 'TEXT'),
+    ('work_item', 'head_sha', 'TEXT'),
 )
 DATABASES = ('sessions', 'raw')
 

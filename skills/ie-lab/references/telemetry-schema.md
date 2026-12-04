@@ -11,7 +11,7 @@ All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overri
 - `jidoka init --in-repo --repo <path>` — Opt a repo into `<repo>/.jidoka/`.
 - `jidoka config --repo <path>` — Print merged config (`default` < `~/.jidoka/config.toml` < `<repo>/.jidoka/config.toml`) plus `contexts` (`~/.jidoka/operator.md`, repo `context.md`) with `stale` flags.
 - `jidoka ingest [--repo <path>] [--t3-db <path>] [--if-idle] [--no-git] [--no-github]` — Incrementally load Claude Code, Codex, and Antigravity logs, extract T3 `approval`/`dispatch` waits, incrementally enrich discovered local git repos, and (when `[telemetry.github].repos` is configured) incrementally sync GitHub PRs and Actions `?filter=all` jobs via `gh`. `--if-idle` exits `0` with `{"skipped": "locked"}` if another ingest holds the lock. Never pass `--full` casually (it deletes and rebuilds the DB).
-- `jidoka ingest --git <repo> | --github | --github-repo <owner/repo> | --github-jobs <path> | --github-prs <path> [--with-logs]` — Run targeted git or GitHub enrichment (pass `--with-logs` to also ingest agent logs in the same run).
+- `jidoka ingest --git <repo> | --github | --github-repo <owner/repo> | --github-jobs <path> | --github-prs <path> | --boundary-events <path> [--with-logs]` — Run targeted git, GitHub, or Tier 1 boundary JSONL enrichment (pass `--with-logs` to also ingest agent logs in the same run).
 - `jidoka sql "<query>"` — Execute a read-only SQL query against `sessions.db` (or open `file:<path>?mode=ro` from Python `sqlite3`).
 - `jidoka netdata` — List charts and dimensions from the Netdata Agent at `127.0.0.1:19999`. Add `--chart <id>` to read a series.
 - `jidoka quota [--source claude|codex|agy] [--cached] [--no-store] [--calibrate]` — Probe live subscription quota remaining and reset windows from Claude (`stream-json` `get_usage`), Codex (`app-server` `account/rateLimits/read`), and Antigravity (`agy -p "/usage"`), store snapshots in `quota_snapshot`, and optionally estimate current-window burn rates.
@@ -37,10 +37,10 @@ Query the canonical views rather than raw vendor columns:
 - **`v_canonical_turn_interval`**: `turn_id`, `session_id`, `start_ms`, `end_ms` (falls back to latest model response), `end_source` (`explicit`|`inferred_response`), `status`, `trigger`, `is_human` (`1` for `human`/`sdk`, `0` for automated notifications/peer/parent messages).
 - **`v_canonical_model_response`**: `response_id`, `session_id`, `turn_id`, `source`, `provider`, `model`, `created_at`, `uncached_in`, `cache_read`, `cw5m`, `cw1h`, `out`, `reasoning`, `native_cost_usd` (always `NULL` by design), `is_api_error`.
 - **`v_canonical_session_coverage`**: `session_id`, `root_session_id`, `source`, `pr_link_count`, `file_edit_count`, `compaction_count`.
-- **`v_canonical_work_item`**: `id`, `repo`, `repo_key`, `pr_number`, `item_kind` (`pr` if `pr_number > 0`, else `commit`), `diff_class` (`db`|`logic`|`mechanical`|`unknown`), `files`, `additions`, `deletions`, `merged_at`.
+- **`v_canonical_work_item`**: `id`, `repo`, `repo_key`, `pr_number`, `item_kind` (`pr` if `pr_number > 0`, else `commit`), `diff_class` (`db`|`logic`|`mechanical`|`unknown`), `files`, `additions`, `deletions`, `merged_at`, `head_branch`, `head_sha`.
 - **`v_canonical_session_work_item`**: `session_id`, `work_item_id` (links sessions to work items via `pr_link` and `wait_interval`).
 - **`v_canonical_quota_latest`**: latest `quota_snapshot` per `(source, scope, window_id)` with `used_pct`, `remaining_pct`, `resets_at_ms`, `plan_type`, `reset_credits`.
-- **Base enrichment & action tables**: `work_item_file(work_item_id, path)`, `work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)`, `wait_interval(session_id, work_item_id, start_ms, end_ms, bucket)` (`ci`|`review`|`approval`|`dispatch`|`lock`|`unknown`; note `approval` waits are nested inside `v_canonical_turn_interval` and must not be added on top of turn wall time), `verdict(work_item_id, reviewer_model, round, verdict, p_level)`, `defect_escape(work_item_id, detected_at, severity, source, discovery_delay_ms)`, `command_exec`, `action`, `compaction`, `pr_link`.
+- **Base enrichment & action tables**: `work_item_file(work_item_id, path)`, `work_item_commit(repo_key, sha, work_item_id, subject, committed_at_ms)`, `wait_interval(session_id, work_item_id, start_ms, end_ms, bucket)` (`ci`|`review`|`approval`|`dispatch`|`lock`|`unknown`; note `approval` waits are nested inside `v_canonical_turn_interval` and must not be added on top of turn wall time), `boundary_event(ts_ms, controller, event, resource_kind, resource_id, session_id, work_item_id, workdir, branch, pr_number, head_sha, wait_ms, outcome, reason)`, `verdict(work_item_id, reviewer_model, round, verdict, p_level)`, `defect_escape(work_item_id, detected_at, severity, source, discovery_delay_ms)`, `command_exec`, `action`, `compaction`, `pr_link`.
 
 ## 3. Mandatory MSA Checks Before Trusting Telemetry
 
@@ -79,6 +79,10 @@ lookback_days = 0                # 0 = full history on initial scan
 repos = []                       # opt-in "owner/repo" slugs synced via `gh`
 lookback_days = 30               # initial backfill window
 overlap_days = 7                 # CI rerun overlap window
+max_runs = 200                   # max completed workflow runs checked per sync
+
+[telemetry.boundary]
+files = []                       # optional append-only boundary JSONL paths ingested automatically
 
 [operator]
 timezone = ""

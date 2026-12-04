@@ -39,3 +39,7 @@ lookback_days = 0
 repos = []
 lookback_days = 30
 overlap_days = 7
+max_runs = 200
+
+[telemetry.boundary]
+files = []

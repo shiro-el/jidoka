@@ -8,7 +8,11 @@ from datetime import UTC, datetime
 from jidoka.errors import UsageError
 from jidoka.telemetry.base import canonical_repo_key, ms
 from jidoka.telemetry.db import DB
-from jidoka.telemetry.github_enrich import ingest_github_jobs_data, ingest_github_prs_data
+from jidoka.telemetry.github_enrich import (
+    backfill_ci_wait_links,
+    ingest_github_jobs_data,
+    ingest_github_prs_data,
+)
 
 REPO_SLUG_RE = re.compile(r'^[^/\s]+/[^/\s]+$')
 DAY_MS = 86_400_000
@@ -20,6 +24,8 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
+        headRefName
+        headRefOid
         createdAt
         updatedAt
         mergedAt
@@ -116,6 +122,8 @@ def _normalize_graphql_pr(repo: str, node: dict) -> dict:
     return {
         'number': node.get('number'),
         'repo': repo,
+        'headRefName': node.get('headRefName'),
+        'headRefOid': node.get('headRefOid'),
         'createdAt': node.get('createdAt'),
         'mergedAt': node.get('mergedAt'),
         'readyForReviewAt': ready_at,
@@ -143,9 +151,11 @@ def sync_github_prs(
     now = int(time.time() * 1000) if now_ms is None else now_ms
 
     wm_key = f'github_prs_watermark:{repo_key}'
+    ref_backfill_key = f'github_prs_ref_backfill:{repo_key}'
     raw_wm = db.get_meta(wm_key)
     prev_wm = int(raw_wm) if raw_wm and raw_wm.isdigit() else None
-    if prev_wm is not None:
+    needs_ref_backfill = prev_wm is not None and db.get_meta(ref_backfill_key) != '1'
+    if prev_wm is not None and not needs_ref_backfill:
         cutoff_ms: int | None = max(0, prev_wm - 60_000)
     elif lookback_days > 0:
         cutoff_ms = max(0, now - lookback_days * DAY_MS)
@@ -213,6 +223,7 @@ def sync_github_prs(
     try:
         if max_updated_ms > 0:
             db.set_meta(wm_key, str(max_updated_ms))
+        db.set_meta(ref_backfill_key, '1')
         db.set_meta(f'last_sync:github_prs:{repo_key}', str(now))
         db.x('COMMIT')
     except BaseException:
@@ -270,6 +281,7 @@ def sync_github_jobs(
 
     envelopes: list[dict] = []
     fetched_attempts: list[tuple[str, int]] = []
+    cached_run_refs: list[tuple[str, int | None, str | None, str | None, int | None]] = []
     max_created_ms = prev_wm or 0
     runs_skipped_cached = 0
 
@@ -282,10 +294,18 @@ def sync_github_jobs(
         if created_ms is not None and created_ms > max_created_ms:
             max_created_ms = created_ms
         attempt = int(run.get('run_attempt') or 1)
+        pr_num = None
+        prs_field = run.get('pull_requests')
+        if isinstance(prs_field, list) and prs_field and isinstance(prs_field[0], dict):
+            pr_num = prs_field[0].get('number')
+        head_branch = run.get('head_branch')
+        head_sha = run.get('head_sha')
+
         attempt_key = f'gh_run_attempt:{repo_key}:{run_id}'
         cached = db.get_meta(attempt_key)
         if cached and cached.isdigit() and int(cached) >= attempt:
             runs_skipped_cached += 1
+            cached_run_refs.append((run_id, pr_num, head_sha, head_branch, created_ms))
             continue
 
         all_jobs: list[dict] = []
@@ -303,18 +323,17 @@ def sync_github_jobs(
                 break
             jpage += 1
 
-        pr_num = None
-        prs_field = run.get('pull_requests')
-        if isinstance(prs_field, list) and prs_field and isinstance(prs_field[0], dict):
-            pr_num = prs_field[0].get('number')
-
         envelopes.append({
             'repo': slug,
             'pr_number': pr_num,
+            'head_branch': head_branch,
+            'head_sha': head_sha,
             'workflow_run': {
                 'id': run_id_raw,
                 'created_at': run.get('created_at'),
                 'run_attempt': attempt,
+                'head_branch': head_branch,
+                'head_sha': head_sha,
             },
             'jobs': all_jobs,
         })
@@ -337,8 +356,19 @@ def sync_github_jobs(
         }
     )
 
+    backfilled_links = 0
     db.begin()
     try:
+        for run_id, pr_num, head_sha, head_branch, created_ms in cached_run_refs:
+            backfilled_links += backfill_ci_wait_links(
+                db,
+                slug,
+                run_id,
+                pr_num=pr_num,
+                head_sha=head_sha,
+                head_branch=head_branch,
+                ts_ms=created_ms,
+            )
         for attempt_key, attempt in fetched_attempts:
             db.set_meta(attempt_key, str(attempt))
         if max_created_ms > 0:
@@ -355,6 +385,7 @@ def sync_github_jobs(
         'runs_checked': len(runs),
         'runs_fetched': len(envelopes),
         'runs_skipped_cached': runs_skipped_cached,
+        'backfilled_links': backfilled_links,
     }
 
 
@@ -364,11 +395,18 @@ def sync_github_repo(
     *,
     lookback_days: int = 30,
     overlap_days: int = 7,
+    max_runs: int = 200,
     now_ms: int | None = None,
     runner: GhRunner = run_gh,
 ) -> dict:
     prs = sync_github_prs(db, repo, lookback_days=lookback_days, now_ms=now_ms, runner=runner)
     jobs = sync_github_jobs(
-        db, repo, lookback_days=lookback_days, overlap_days=overlap_days, now_ms=now_ms, runner=runner,
+        db,
+        repo,
+        lookback_days=lookback_days,
+        overlap_days=overlap_days,
+        max_runs=max_runs,
+        now_ms=now_ms,
+        runner=runner,
     )
     return {'repo': prs['repo'], 'prs': prs, 'jobs': jobs}

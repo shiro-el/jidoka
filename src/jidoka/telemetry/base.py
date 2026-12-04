@@ -76,10 +76,13 @@ def deduplicate_work_items(conn) -> dict[str, int]:
             continue
         seen_dups.add(dup_id)
         dup_row = conn.execute(
-            'SELECT diff_class, files, additions, deletions, merged_at FROM work_item WHERE id = ?', (dup_id,)
+            'SELECT diff_class, files, additions, deletions, merged_at, head_branch, head_sha '
+            'FROM work_item WHERE id = ?',
+            (dup_id,),
         ).fetchone()
         surv_row = conn.execute(
-            'SELECT diff_class, files, additions, deletions, merged_at, repo_key FROM work_item WHERE id = ?',
+            'SELECT diff_class, files, additions, deletions, merged_at, repo_key, head_branch, head_sha '
+            'FROM work_item WHERE id = ?',
             (surv_id,),
         ).fetchone()
         if dup_row is None or surv_row is None:
@@ -91,11 +94,14 @@ def deduplicate_work_items(conn) -> dict[str, int]:
         new_dels = surv_row[3] if surv_row[3] is not None else dup_row[3]
         new_merged = surv_row[4] if surv_row[4] is not None else dup_row[4]
         surv_repo_key = surv_row[5]
+        new_branch = surv_row[6] if surv_row[6] is not None else dup_row[5]
+        new_sha = surv_row[7] if surv_row[7] is not None else dup_row[6]
         conn.execute(
             '''UPDATE work_item
-               SET diff_class = ?, files = ?, additions = ?, deletions = ?, merged_at = ?
+               SET diff_class = ?, files = ?, additions = ?, deletions = ?, merged_at = ?,
+                   head_branch = ?, head_sha = ?
                WHERE id = ?''',
-            (new_class, new_files, new_adds, new_dels, new_merged, surv_id),
+            (new_class, new_files, new_adds, new_dels, new_merged, new_branch, new_sha, surv_id),
         )
         # Re-point child tables safely without violating child UNIQUE constraints.
         conn.execute(
@@ -112,6 +118,11 @@ def deduplicate_work_items(conn) -> dict[str, int]:
         )
         conn.execute('DELETE FROM defect_escape WHERE work_item_id = ?', (dup_id,))
         conn.execute('UPDATE wait_interval SET work_item_id = ? WHERE work_item_id = ?', (surv_id, dup_id))
+        has_be = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='boundary_event'"
+        ).fetchone()
+        if has_be:
+            conn.execute('UPDATE boundary_event SET work_item_id = ? WHERE work_item_id = ?', (surv_id, dup_id))
         has_wif = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_file'"
         ).fetchone()
