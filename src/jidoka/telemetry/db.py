@@ -8,7 +8,7 @@ from pathlib import Path
 from jidoka.telemetry.base import clean
 from jidoka.workspace import jidoka_home
 
-SCHEMA_VERSION = '2'
+SCHEMA_VERSION = '3'
 SCHEMA_FILES = ('schema.sql', 'canonical.sql')
 ADDED_COLUMNS = (
     ('session', 't3_thread_id', 'TEXT'),
@@ -33,6 +33,33 @@ def schema_text() -> str:
     return ''.join(resources.files('jidoka.telemetry').joinpath(n).read_text() for n in SCHEMA_FILES)
 
 
+def _upgrade_defect_escape_table(c: sqlite3.Connection) -> None:
+    """Rebuild legacy defect_escape table when its CHECK constraint predates 'post_merge_fix'."""
+    row = c.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'defect_escape'"
+    ).fetchone()
+    if not row or not row[0] or 'post_merge_fix' in row[0]:
+        return
+    c.execute('''
+        CREATE TABLE defect_escape__new (
+          id                 INTEGER PRIMARY KEY,
+          work_item_id       INTEGER NOT NULL REFERENCES work_item(id),
+          detected_at        INTEGER NOT NULL,
+          severity           TEXT,
+          source             TEXT NOT NULL CHECK (source IN ('integration', 'hotfix', 'incident', 'post_merge_fix')),
+          discovery_delay_ms INTEGER,
+          UNIQUE (work_item_id, source, detected_at)
+        )
+    ''')
+    c.execute('''
+        INSERT INTO defect_escape__new(id, work_item_id, detected_at, severity, source, discovery_delay_ms)
+        SELECT id, work_item_id, detected_at, severity, source, discovery_delay_ms
+        FROM defect_escape
+    ''')
+    c.execute('DROP TABLE defect_escape')
+    c.execute('ALTER TABLE defect_escape__new RENAME TO defect_escape')
+
+
 def migrate(c: sqlite3.Connection) -> None:
     """Bring a fresh or legacy session-db database to the current schema without touching existing rows.
 
@@ -51,6 +78,7 @@ def migrate(c: sqlite3.Connection) -> None:
             cols = {r[1] for r in c.execute(f'PRAGMA table_info({table})')}
             if cols and column not in cols:
                 c.execute(f'ALTER TABLE {table} ADD COLUMN {column} {decl}')
+        _upgrade_defect_escape_table(c)
         for statement in split_statements(script):
             c.execute(statement)
         c.executemany('INSERT OR REPLACE INTO meta VALUES (?, ?)',

@@ -6,6 +6,7 @@ from jidoka.errors import StorageError, UsageError
 from jidoka.telemetry.base import canonical_repo_key, deduplicate_work_items, ms
 from jidoka.telemetry.db import DB
 from jidoka.telemetry.git_enrich import classify_diff
+from jidoka.telemetry.verdict_enrich import parse_verdict_from_text
 
 GITHUB_URL_REPO_RE = re.compile(r'github\.com[:/]([^/]+/[^/]+?)(?:\.git)?(?:/|$)', re.IGNORECASE)
 _SHARED_BRANCHES = frozenset({'main', 'master', 'develop', 'head'})
@@ -718,6 +719,12 @@ def ingest_github_prs_data(
                     raw_state = str(rev.get('verdict') or rev.get('state') or '').strip().upper()
                     verdict_val = VERDICT_MAP.get(raw_state, 'NO_VERDICT')
                     p_level = rev.get('p_level')
+                    if verdict_val == 'NO_VERDICT':
+                        body_verdict, body_p = parse_verdict_from_text(str(rev.get('body') or ''))
+                        if body_verdict is not None:
+                            verdict_val = body_verdict
+                        if p_level is None and body_p is not None:
+                            p_level = body_p
                     db.x(
                         '''INSERT INTO verdict(work_item_id, reviewer_model, round, verdict, p_level)
                            VALUES (?, ?, ?, ?, ?)

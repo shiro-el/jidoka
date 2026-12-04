@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS defect_escape (
   work_item_id       INTEGER NOT NULL REFERENCES work_item(id),
   detected_at        INTEGER NOT NULL,
   severity           TEXT,
-  source             TEXT NOT NULL CHECK (source IN ('integration', 'hotfix', 'incident')),
+  source             TEXT NOT NULL CHECK (source IN ('integration', 'hotfix', 'incident', 'post_merge_fix')),
   discovery_delay_ms INTEGER,
   UNIQUE (work_item_id, source, detected_at)
 );
@@ -232,3 +232,48 @@ FROM (
   FROM quota_snapshot q
 )
 WHERE rn = 1;
+
+-- Agent-executed PR review/comment actions across CLI (gh pr comment/review, gh api) and MCP tools.
+-- Used to separate agent-authored comments posted under the human GitHub token from true human reviews
+-- (remaining unmatched comments give an upper bound on human review volume).
+DROP VIEW IF EXISTS v_canonical_pr_agent_actions;
+CREATE VIEW v_canonical_pr_agent_actions AS
+SELECT 'command_exec' AS channel,
+       a.session_id,
+       a.id AS action_id,
+       a.tool_call_id,
+       a.started_at AS ts_ms,
+       r.name AS repo,
+       CASE
+         WHEN ce.command LIKE '%gh pr review%' THEN 'gh_pr_review'
+         WHEN ce.command LIKE '%gh pr comment%' THEN 'gh_pr_comment'
+         ELSE 'gh_api_pr_comment'
+       END AS action_kind,
+       ce.command AS payload
+FROM command_exec ce
+JOIN action a ON a.id = ce.action_id
+JOIN session s ON s.id = a.session_id
+LEFT JOIN workdir w ON w.id = s.workdir_id
+LEFT JOIN repo r ON r.id = w.repo_id
+WHERE ce.command LIKE '%gh pr comment%'
+   OR ce.command LIKE '%gh pr review%'
+   OR (ce.command LIKE '%gh api%' AND ce.command LIKE '%/pulls/%'
+       AND (ce.command LIKE '%/comments%' OR ce.command LIKE '%/reviews%'))
+UNION ALL
+SELECT 'mcp_tool' AS channel,
+       tc.session_id,
+       NULL AS action_id,
+       tc.id AS tool_call_id,
+       tc.started_at AS ts_ms,
+       r.name AS repo,
+       t.name AS action_kind,
+       b.text AS payload
+FROM tool_call tc
+JOIN tool t ON t.id = tc.tool_id
+JOIN session s ON s.id = tc.session_id
+LEFT JOIN workdir w ON w.id = s.workdir_id
+LEFT JOIN repo r ON r.id = w.repo_id
+LEFT JOIN blob b ON b.id = tc.input_blob_id
+WHERE t.name IN ('pull_request_review', 'pull_request_respond', 'pull_request_comment', 'pr_review', 'pr_comment')
+   OR lower(t.name) LIKE '%pull_request_review%'
+   OR lower(t.name) LIKE '%pull_request_respond%';

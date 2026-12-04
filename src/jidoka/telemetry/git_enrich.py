@@ -54,6 +54,12 @@ HOTFIX_REF_RE = re.compile(
     r'(?:\s+(?:for|of|commit|pr))?\s+(?:commit\s+)?(?:(?P<sha>[0-9a-f]{7,40})|#(?P<pr>\d+))\b',
     re.IGNORECASE,
 )
+POST_MERGE_FIX_SUBJECT_RE = re.compile(r'^fix(?:\([^)]*\))?:\s+', re.IGNORECASE)
+_SZZ_SKIP_PATH_RE = re.compile(
+    r'\.generated\.|lock\b|docs/api/|(?:^|/)(?:__tests__|tests?)/|\.(?:test|spec|typecheck)\.|(?:\.md|\.json)$',
+    re.IGNORECASE,
+)
+_HUNK_DEL_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? ')
 
 
 @dataclass(frozen=True)
@@ -266,6 +272,91 @@ def _resolve_escape_targets(
     return targets
 
 
+def _detect_post_merge_szz_escapes(
+    repo_path: Path,
+    commit: CommitDiff,
+    current_wid: int,
+    by_sha: dict[str, tuple[int, int]],
+    mechanical_shas: set[str],
+    *,
+    max_hunks: int = 6,
+) -> list[tuple[int, int, str, str]]:
+    """SZZ-lite post-merge escape detection for `fix(...):` commits lacking an explicit #PR/SHA back-reference.
+
+    Filters out comment/blank/import lines, `*.typecheck.*`/test/generated files, and mechanical
+    (formatting/rename/import-only) blamed commits to prevent common SZZ false-attribution noise.
+    """
+    if not POST_MERGE_FIX_SUBJECT_RE.match(commit.subject.strip()):
+        return []
+    candidate_files = [p for p in commit.files if p and not _SZZ_SKIP_PATH_RE.search(p.replace('\\', '/'))]
+    if not candidate_files:
+        return []
+    parent_check = subprocess.run(
+        ['git', '-C', str(repo_path), 'rev-parse', '--verify', f'{commit.sha}^1'],
+        capture_output=True, text=True,
+    )
+    if parent_check.returncode != 0:
+        return []
+    base_sha = parent_check.stdout.strip()
+    diff_proc = subprocess.run(
+        ['git', '-C', str(repo_path), 'diff', '--unified=0', base_sha, commit.sha, '--', *candidate_files[:12]],
+        capture_output=True, text=True, errors='replace',
+    )
+    if diff_proc.returncode != 0:
+        return []
+
+    blamed_hits: dict[int, tuple[int, int]] = {}
+    cur_file: str | None = None
+    hunks_done = 0
+    for line in diff_proc.stdout.splitlines():
+        if line.startswith('--- a/'):
+            cur_file = line[6:]
+            continue
+        if not cur_file or hunks_done >= max_hunks:
+            continue
+        m = _HUNK_DEL_RE.match(line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if start <= 0 or count <= 0:
+            continue
+        end = min(start + count - 1, start + 3)
+        blame_proc = subprocess.run(
+            [
+                'git', '-C', str(repo_path), 'blame', '-w', '-M', '-C', '-p',
+                f'-L{start},{end}', base_sha, '--', cur_file,
+            ],
+            capture_output=True, text=True, errors='replace',
+        )
+        if blame_proc.returncode != 0:
+            continue
+        cur_bsha: str | None = None
+        for bl in blame_proc.stdout.splitlines():
+            if len(bl) >= 40 and bl[40:41] == ' ':
+                cur_bsha = bl[:40].lower()
+            elif bl.startswith('\t') and cur_bsha is not None:
+                code_line = bl[1:]
+                if _is_comment_or_blank(code_line) or IMPORT_LINE_RE.match(code_line):
+                    cur_bsha = None
+                    continue
+                if cur_bsha in mechanical_shas:
+                    cur_bsha = None
+                    continue
+                hit = by_sha.get(cur_bsha)
+                if hit is not None and hit[0] != current_wid and hit[1] < commit.committed_at_ms:
+                    prev_count, prev_ts = blamed_hits.get(hit[0], (0, hit[1]))
+                    blamed_hits[hit[0]] = (prev_count + 1, min(prev_ts, hit[1]))
+                cur_bsha = None
+        hunks_done += 1
+
+    if not blamed_hits:
+        return []
+    # Pick the most frequently blamed introducing work_item (tie-break by earliest committed_at_ms)
+    best_wid, (_, best_ts) = max(blamed_hits.items(), key=lambda kv: (kv[1][0], -kv[1][1]))
+    return [(best_wid, best_ts, 'post_merge_fix', 'medium')]
+
+
 def _upsert_work_item(
     db: DB,
     repo: str,
@@ -459,6 +550,19 @@ def ingest_git(
     entries = [rec for rec in raw_log.split('\x1e') if rec.strip()]
 
     by_sha, by_pr, by_subject = _load_escape_baseline(db, repo_key) if used_incremental else ({}, {}, {})
+    mechanical_shas: set[str] = (
+        {
+            str(sha).lower()
+            for (sha,) in db.x(
+                '''SELECT wic.sha FROM work_item_commit wic
+                   JOIN work_item w ON w.id = wic.work_item_id
+                   WHERE wic.repo_key = ? AND w.diff_class = 'mechanical' ''',
+                (repo_key,),
+            ).fetchall()
+        }
+        if used_incremental
+        else set()
+    )
     class_counts = {'db': 0, 'logic': 0, 'mechanical': 0, 'unknown': 0}
     work_items = 0
     escapes = 0
@@ -495,9 +599,10 @@ def ingest_git(
             work_items += 1
             class_counts[diff_class] += 1
 
-            for target_wid, target_merged_at, source, severity in _resolve_escape_targets(
-                diff, by_sha, by_pr, by_subject
-            ):
+            escape_targets = _resolve_escape_targets(diff, by_sha, by_pr, by_subject)
+            if not escape_targets:
+                escape_targets = _detect_post_merge_szz_escapes(repo_path, diff, wid, by_sha, mechanical_shas)
+            for target_wid, target_merged_at, source, severity in escape_targets:
                 if target_wid == wid:
                     continue
                 delay_ms = max(committed_at_ms - target_merged_at, 0)
@@ -512,6 +617,8 @@ def ingest_git(
                 escapes += 1
 
             by_sha[sha.lower()] = (wid, committed_at_ms)
+            if diff_class == 'mechanical':
+                mechanical_shas.add(sha.lower())
             if pr_num is not None:
                 by_pr[pr_num] = (wid, committed_at_ms)
             by_subject[subject.strip()] = (wid, committed_at_ms)

@@ -26,6 +26,7 @@ from jidoka.telemetry.quota import (
     store_quota_snapshots,
     window_to_json,
 )
+from jidoka.telemetry.verdict_enrich import ingest_session_verdicts
 from jidoka.workspace import ensure_workspace, init_in_repo, jidoka_home, repo_root
 
 DEFAULT_MAX_OUTPUT_BYTES = 30_000
@@ -186,7 +187,7 @@ def ingest(args: argparse.Namespace) -> dict:
             result['logs_ingested'] = run_logs
 
             needs_db = bool(
-                git_paths or gh_jobs_paths or gh_prs_paths or boundary_paths
+                run_logs or git_paths or gh_jobs_paths or gh_prs_paths or boundary_paths
                 or configured_boundary_paths or run_auto_git or github_targets
             )
             if not needs_db:
@@ -264,6 +265,10 @@ def ingest(args: argparse.Namespace) -> dict:
                         enrichment['boundary_events'] = be_results
                     if be_errors:
                         enrichment['boundary_errors'] = be_errors
+                if run_logs:
+                    verdict_summary = ingest_session_verdicts(db)
+                    if verdict_summary['verdicts_upserted'] > 0:
+                        enrichment['session_verdicts'] = [verdict_summary]
                 result['session_count_in_db'] = int(db.one('SELECT count(*) FROM session') or 0)
             finally:
                 db.c.close()
