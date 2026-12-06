@@ -13,20 +13,36 @@ from jidoka.telemetry.base import canonical_repo_key
 from jidoka.telemetry.db import DB
 
 _REVIEW_TITLE_RE = re.compile(r'\b(?:review|audit|interrogate|re-?check|verdict)\b', re.IGNORECASE)
-_VERDICT_FAIL_RE = re.compile(
-    r'(?:verdict\s*[:\-]\s*[`*_]*\s*(?:request[_\s-]?changes|changes[_\s-]?requested|fail)\b'
-    r'|\bREQUEST_CHANGES\b)',
+_VERDICT_HEADER_RE = re.compile(
+    r'(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|`)?verdict(?:\*\*|`)?\s*[:\-=]\s*(?:\*\*|`)?'
+    r'(request[_\s-]?changes|changes[_\s-]?requested|fail|approve[d]?|pass|no[_\s-]?verdict)\b',
     re.IGNORECASE,
 )
-_VERDICT_PASS_RE = re.compile(
-    r'(?:verdict\s*[:\-]\s*[`*_]*\s*(?:approve[d]?|pass)\b'
-    r'|\*\*\s*verdict\s*:\s*`?approve`?\s*\*\*)',
+_VERDICT_INLINE_RE = re.compile(
+    r'\bverdict\s*[:\-=]\s*[`*_\s]*'
+    r'(request[_\s-]?changes|changes[_\s-]?requested|fail|approve[d]?|pass|no[_\s-]?verdict)\b',
     re.IGNORECASE,
 )
+_VERDICT_FAIL_BARE_RE = re.compile(r'\bREQUEST_CHANGES\b', re.IGNORECASE)
+_VERDICT_PASS_BARE_RE = re.compile(r'(?:^|\n)\s*(?:##+\s*)?(?:\*\*|`)?APPROVE(?:D)?(?:\*\*|`)?\b', re.IGNORECASE)
 _VERDICT_NONE_RE = re.compile(r'\bNO_VERDICT\b', re.IGNORECASE)
-_ROUND_RE = re.compile(r'\b(?:round|r)\s*([1-9]\d?)\b', re.IGNORECASE)
+_ROUND_WORD_RE = re.compile(r'\bround[-\s]*([1-9]\d?)\b', re.IGNORECASE)
+_ROUND_SHORT_RE = re.compile(
+    r'(?:review(?:er)?|re-?check|audit|verify|stage-?\d|pr\s*#?\d+|#\d+)'
+    r'[^(\n]{0,40}\bR([1-9])(?![\dA-Za-z]|[–—-](?:R?\d|[a-zA-Z]))',
+    re.IGNORECASE,
+)
 _PR_REF_RE = re.compile(r'(?:/pull/|PR\s*#|#)(\d{2,6})\b', re.IGNORECASE)
 _P_LEVEL_RE = re.compile(r'\b(P[0-3])\b')
+
+
+def _classify_verdict_token(token: str) -> str:
+    norm = re.sub(r'[\s-]+', '_', token.strip().upper())
+    if norm in ('REQUEST_CHANGES', 'CHANGES_REQUESTED', 'FAIL'):
+        return 'FAIL'
+    if norm in ('APPROVE', 'APPROVED', 'PASS'):
+        return 'PASS'
+    return 'NO_VERDICT'
 
 
 def parse_verdict_from_text(text: str) -> tuple[str | None, str | None]:
@@ -34,12 +50,22 @@ def parse_verdict_from_text(text: str) -> tuple[str | None, str | None]:
     if not text:
         return None, None
     verdict: str | None = None
-    if _VERDICT_FAIL_RE.search(text):
-        verdict = 'FAIL'
-    elif _VERDICT_PASS_RE.search(text):
-        verdict = 'PASS'
-    elif _VERDICT_NONE_RE.search(text):
-        verdict = 'NO_VERDICT'
+    header_matches = _VERDICT_HEADER_RE.findall(text)
+    if header_matches:
+        verdict = _classify_verdict_token(header_matches[-1])
+    else:
+        inline_matches = _VERDICT_INLINE_RE.findall(text)
+        if inline_matches:
+            verdict = _classify_verdict_token(inline_matches[-1])
+        else:
+            has_fail = bool(_VERDICT_FAIL_BARE_RE.search(text))
+            has_pass = bool(_VERDICT_PASS_BARE_RE.search(text))
+            if has_fail and not has_pass:
+                verdict = 'FAIL'
+            elif has_pass and not has_fail:
+                verdict = 'PASS'
+            elif _VERDICT_NONE_RE.search(text):
+                verdict = 'NO_VERDICT'
     if verdict is None:
         return None, None
 
@@ -54,8 +80,11 @@ def parse_verdict_from_text(text: str) -> tuple[str | None, str | None]:
 def _extract_round(title: str | None) -> int | None:
     if not title:
         return None
-    m = _ROUND_RE.search(title)
-    return int(m.group(1)) if m else None
+    m = _ROUND_WORD_RE.search(title)
+    if m:
+        return int(m.group(1))
+    m2 = _ROUND_SHORT_RE.search(title)
+    return int(m2.group(1)) if m2 else None
 
 
 def _resolve_work_item_for_session(

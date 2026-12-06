@@ -10,7 +10,7 @@ from support.db import query
 from support.repo import git
 
 from jidoka.telemetry.db import DB
-from jidoka.telemetry.verdict_enrich import ingest_session_verdicts
+from jidoka.telemetry.verdict_enrich import _extract_round, ingest_session_verdicts, parse_verdict_from_text
 
 BASE_TS = int(datetime(2026, 11, 10, 12, 0, 0, tzinfo=UTC).timestamp())
 
@@ -197,3 +197,29 @@ def test_session_verdicts_and_pr_agent_actions_view(tmp_path):
         ]
     finally:
         db.c.close()
+
+
+def test_verdict_enrich_rejects_audit_track_ids_as_rounds_and_prose_request_changes():
+    """Catches audit track IDs (R3-a, R5, R6-R8 P2s) inflating review rounds and APPROVE headers mentioning REQUEST_CHANGES turning into FAIL."""
+    # Real past false-positive titles from sopodam-web audit tracks
+    assert _extract_round('R5 (Opus): Close R1 pre-release audit blind spots') is None
+    assert _extract_round('R3-a (Opus): Exhaustive DB security, IDOR & 3VL invariant audit') is None
+    assert _extract_round('R8 (Opus): Deep financial, pricing, discount & accounting math audit') is None
+    assert _extract_round('Stage-3 Seat 2 (Opus medium): Epic B PR #2896 (R6-R8 P2s)') is None
+
+    # Legitimate review-round titles must still extract exact round numbers
+    assert _extract_round('Round 2 review PR #42') == 2
+    assert _extract_round('Cross-Vendor Reviewer R3 (Claude Sonnet 5.5 high): PR #2974') == 3
+    assert _extract_round('Stage-3 R2 (Opus high): Epic A PR #2909') == 2
+    assert _extract_round('Verify PR #2361 R2 (Cell 2105 PR 2 fix)') == 2
+
+    # Structured APPROVE header must win even when body prose mentions REQUEST_CHANGES
+    assert parse_verdict_from_text(
+        'verdict: APPROVE\n\nAll prior REQUEST_CHANGES blockers are resolved.'
+    ) == ('PASS', None)
+    assert parse_verdict_from_text(
+        'Previous round returned REQUEST_CHANGES.\n**Verdict:** `APPROVE`\n'
+    ) == ('PASS', None)
+    assert parse_verdict_from_text(
+        'verdict: REQUEST_CHANGES\n\n1. P1 null dereference.'
+    ) == ('FAIL', 'P1')
