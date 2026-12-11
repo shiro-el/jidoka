@@ -8,6 +8,7 @@ from jidoka.skill_validator import LINK_RE, REF_DEF_RE, Violation, _strip_fenced
 ALLOWED_EVIDENCE_TAGS = frozenset({
     'measured',
     'derived',
+    'cited',
     'observed-in-repo',
     'user-reported',
     'inferred',
@@ -44,12 +45,6 @@ KNOWN_NONSTANDARD_TAGS = frozenset({
     'measured-in-repo',
     'empirical',
     'theoretical',
-})
-
-NON_TAG_COLON_PREFIXES = frozenset({
-    'http', 'https', 'mailto', 'file', 'note', 'warning', 'tip', 'important', 'caution',
-    'todo', 'fixme', 'status', 'date', 'ref', 'see', 'figure', 'table', 'eq', 'section',
-    'step', 'phase', 'lane', 'pr', 'issue', 'url', 'link', 'path', 'cmd', 'env',
 })
 
 # Matches plain or single-backticked bracket tokens like [measured: params.json] or `[derived]`
@@ -173,31 +168,76 @@ def _is_explicit_fail_value(key: str, val: object) -> bool:
     return False
 
 
+POSITIVE_SCOPE_COUNT_SUFFIXES = (
+    '_count',
+    '_rows',
+    '_runs',
+    '_sessions',
+    '_items',
+    '_prs',
+    '_threads',
+    '_events',
+)
+
+
+def _is_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _find_explicit_failure(prefix: str, obj: dict) -> str | None:
+    for k, v in obj.items():
+        if _is_explicit_fail_value(k, v):
+            return f'{prefix}.{k} indicates MSA failure ({v!r})'
+        if isinstance(v, dict):
+            nested = _find_explicit_failure(f'{prefix}.{k}', v)
+            if nested:
+                return nested
+    return None
+
+
+def _collect_scope_counts(obj: dict) -> list[float]:
+    counts: list[float] = []
+    for k, v in obj.items():
+        lk = k.lower()
+        is_count_key = lk in POSITIVE_SCOPE_COUNT_KEYS or lk.endswith(POSITIVE_SCOPE_COUNT_SUFFIXES)
+        if is_count_key and _is_number(v):
+            counts.append(float(v))
+        elif is_count_key and isinstance(v, dict):
+            for sub_v in v.values():
+                if _is_number(sub_v):
+                    counts.append(float(sub_v))
+                elif isinstance(sub_v, dict):
+                    counts.extend(_collect_scope_counts(sub_v))
+        elif isinstance(v, dict):
+            counts.extend(_collect_scope_counts(v))
+    return counts
+
+
 def _evaluate_msa_object(key: str, obj: object) -> tuple[bool, str | None]:
-    """Return (passed, failure_reason) for a candidate MSA witness node."""
-    if key.lower() == 'zero_item_gate':
+    """Return (passed, failure_reason) for a candidate MSA witness node (structural presence + positive count)."""
+    if key.lower() == 'zero_item_gate' and not isinstance(obj, dict):
         if _is_explicit_fail_value(key, obj):
             return False, f'zero_item_gate failed ({obj!r})'
-        if obj is True or (isinstance(obj, str) and obj.strip().lower().startswith('pass')):
+        if _is_number(obj) and obj > 0:
             return True, None
-        if isinstance(obj, (int, float)) and not isinstance(obj, bool) and obj > 0:
-            return True, None
-        return False, f'zero_item_gate has unrecognized value {obj!r}'
+        return (
+            False,
+            f'zero_item_gate ({obj!r}) must be a positive count or an MSA object with a positive numeric scope count',
+        )
 
     if not isinstance(obj, dict):
         return False, f'{key} is not a JSON object'
     if not obj:
         return False, f'{key} is an empty object'
 
-    for k, v in obj.items():
-        if _is_explicit_fail_value(k, v):
-            return False, f'{key}.{k} indicates MSA failure ({v!r})'
+    failure = _find_explicit_failure(key, obj)
+    if failure:
+        return False, failure
 
-    scope_counts = [
-        v for k, v in obj.items()
-        if k.lower() in POSITIVE_SCOPE_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool)
-    ]
-    if scope_counts and all(c <= 0 for c in scope_counts):
+    scope_counts = _collect_scope_counts(obj)
+    if not scope_counts:
+        return False, f'{key} lacks a positive numeric in-scope count (zero-item gate not evidenced)'
+    if all(c <= 0 for c in scope_counts):
         return False, f'{key} reports zero in-scope items'
 
     return True, None
@@ -311,16 +351,16 @@ def validate_study(study_dir: Path) -> StudyReport:
                     refs = _extract_artifact_paths(detail)
                     if refs:
                         _check_artifact_refs(root, md_file, 'derived', refs, add)
+                elif tag == 'cited' and (not sep or not detail):
+                    add(
+                        md_file, 'ungrounded-cited',
+                        f'[{raw_token}] requires an inline textbook/literature citation '
+                        '(e.g. [cited: Hopp & Spearman Ch.8 p.293])',
+                    )
             elif tag in KNOWN_NONSTANDARD_TAGS:
                 add(
                     md_file, 'unknown-evidence-tag',
                     f'[{raw_token}] is not in the closed evidence tag set {sorted(ALLOWED_EVIDENCE_TAGS)}',
-                )
-            elif sep and detail and tag not in NON_TAG_COLON_PREFIXES:
-                add(
-                    md_file, 'unknown-evidence-tag',
-                    f'[{raw_token}] uses an unregistered evidence tag {tag!r}; '
-                    f'allowed: {sorted(ALLOWED_EVIDENCE_TAGS)}',
                 )
 
     uses_telemetry = False
