@@ -26,6 +26,7 @@ def test_shipped_defaults_leave_operator_values_empty(cli, git_repo):
     assert cfg['telemetry']['bot_markers'] == []
     assert cfg['telemetry']['t3_state_db'] == ''
     assert all(v == [] for v in cfg['telemetry']['extra_roots'].values())
+    assert cfg['references'] == {'books_dir': '', 'books_text_cache': ''}
 
 
 def test_repo_config_overrides_user_config_overrides_defaults(cli, git_repo):

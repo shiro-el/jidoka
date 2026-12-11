@@ -23,7 +23,7 @@ For **Formal Gear**, complete all 9 items in `<workspace>/studies/<YYYY-MM-DD>-<
 5. **Constraints & Boundaries:** In-scope vs out-of-scope, irreversible boundaries, budgets/time/attention limits, and cross-system dependencies.
 6. **Reference Mode & Time Horizon:** Key variables' historical trajectory (or expected behavior) and delay-justified time horizon.
 7. **Current System (As-Is):** How the workflow/architecture actually runs today (verified via repo/CI/git/telemetry Gemba, not memory alone).
-8. **Data, Observability & Measurement Validity:** Available evidence across the 4 tiers, known gaps, and telemetry MSA status (if telemetry is used).
+8. **Data, Observability & Measurement Validity:** Available evidence across the closed 7-tag hierarchy, known gaps, and telemetry MSA status (if telemetry is used).
 9. **Success Chain & Routing Plan:** Need → Operational Requirements → TPMs (targets & stopping criteria), deliverable format, **selected track(s)**, and **unselected tracks with reasons**.
 
 ## 3. Three-Stage Tollgates (Formal Gear)

@@ -47,7 +47,7 @@ Quantify by both **incident count share** and **rework token / critical-path tim
 
 - Before prescribing fixes, write the **strongest counter-argument** against each diagnosis (confounders, small `n`, missing telemetry). For disputed or high-stakes audits, dispatch isolated cross-vendor adversarial reviewers grounded on a frozen `grounding.md` (withhold independence credit if fewer than 3 distinct vendors or shared context).
 - **Self-referential verification limit ($T3.2$):** Same-session/same-model self-verification reuses the same cognitive projection $P$; falsify conclusions only via external deterministic oracles (`jidoka validate-study`, executable tests/linters) or isolated cross-vendor review.
-- When auditing maintainability ($V''$) or verification-gate closure, apply the $\mathcal{L}_{\text{struct}}$ table and Rice decision matrix in `references/track-design.md` §8 to identify defect classes that lower to $t \approx 0$ Normal Form gates.
+- Before adding slow CI tests or probabilistic review rounds (which raise variance and queue wait), check whether the defect class can be lowered to a zero-latency local structural check (L1 type/schema invariant or L2 deterministic lint/gate).
 - Rank fixes by the highest viable enforcement level and **impact × effort**:
   - **L1 Structure** (make the error unrepresentable; single owner; fresh context boundary; pre-staged setup)
   - **L2 Lint / Hook / Gate** (fail-closed deterministic check locally and in CI; prove it fails on the real past mistake)

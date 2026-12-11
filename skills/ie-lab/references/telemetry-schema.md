@@ -16,7 +16,7 @@ All commands emit JSON on stdout and diagnostics on stderr (`JIDOKA_HOME` overri
 - `jidoka netdata` — List charts and dimensions from the Netdata Agent at `127.0.0.1:19999`. Add `--chart <id>` to read a series.
 - `jidoka quota [--source claude|codex|agy] [--cached] [--no-store] [--calibrate]` — Probe live subscription quota remaining and reset windows from Claude (`stream-json` `get_usage`), Codex (`app-server` `account/rateLimits/read`), and Antigravity (`agy -p "/usage"`), store snapshots in `quota_snapshot`, and optionally estimate current-window burn rates.
 - `jidoka allocate --plan <path> [--mode auto|batch|pacing|both] [--live|--cached] [--reset-event TARGET=ISO]` — Solve Mode A batch assignment (CP-SAT) and/or Mode B multi-period reset-boundary pacing (GLOP LP, supporting announced extra resets) with optional `--extra opt` (`ortools`).
-- `jidoka validate-study <study-dir>` — Stateless validation of a study directory: verifies inline artifact grounding for `[measured: <file>]`, closed 6-tag evidence enum (`measured`, `derived`, `observed-in-repo`, `user-reported`, `inferred`, `hypothesis`), passing telemetry MSA witness JSON, and Formal Gear `assumptions.md` / excluded tracks.
+- `jidoka validate-study <study-dir>` — Stateless validation of a study directory: verifies inline artifact grounding for `[measured: <file>]` and `[cited: <source>]`, closed 7-tag evidence enum (`measured`, `derived`, `cited`, `observed-in-repo`, `user-reported`, `inferred`, `hypothesis`), structural telemetry MSA witness JSON with positive numeric in-scope counts, and Formal Gear `assumptions.md` / excluded tracks.
 
 ### Netdata Host Metrics
 
@@ -46,9 +46,9 @@ Query the canonical views rather than raw vendor columns:
 
 ## 3. Mandatory MSA Checks Before Trusting Telemetry
 
-Before citing any telemetry number in a study, run a quick Python/SQL MSA check on your locked scope, persist the witness in a study JSON artifact (e.g. `"msa": {"zero_item_gate": "PASS", "sessions": ..., "bot_runs": 0}` so `jidoka validate-study` can verify it deterministically), and report the results:
+Before citing any telemetry number in a study, run a quick Python/SQL MSA check on your locked scope, persist the witness in a study JSON artifact (e.g. `"msa": {"zero_item_gate": "PASS", "sessions": ..., "bot_runs": 0, "unknown_diff_class_share": ..., "unknown_wait_bucket_share": ...}` so `jidoka validate-study` can check structural presence and positive numeric scope counts), and report the results:
 
-1. **Zero-item gate:** Verify `count(*) > 0` for the requested repo/time/root filter. Never report zero defects, zero cost, or zero waits from an empty filter.
+1. **Zero-item gate & `unknown` classification share:** Verify `count(*) > 0` for the requested repo/time/root filter (never report zero defects, zero cost, or zero waits from an empty filter) and disclose the fraction of in-scope items falling into `diff_class = 'unknown'` or `wait_interval.bucket = 'unknown'`.
 2. **Bot & notification hygiene:** Filter `is_bot = 0` for delivery studies (unless explicitly auditing bots) and count real human interventions using `is_human = 1`.
 3. **Billing & pricing coverage:** Read `[billing]` and `[pricing]` from `jidoka config`. Unconfigured sources are `unknown` (never assume API). Never compute cross-vendor USD totals or dollar deltas if any non-zero API token bucket is unpriced (`unpriced_resp > 0`). Keep subscription sources separate from API cash.
 4. **Known telemetry traps to guard against:**
@@ -121,4 +121,8 @@ weekly_quota_pct_per_1m = 0.0    # or per-bucket rates, not both
 
 [diff_classes]
 # Optional per-repo custom path globs evaluated against work_item_file.
+
+[references]
+books_dir = ""                   # optional local textbook PDF root (for 2-hop equation page checks)
+books_text_cache = ""            # optional extracted .txt cache for fast rg search
 ```

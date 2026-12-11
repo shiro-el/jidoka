@@ -43,3 +43,7 @@ max_runs = 200
 
 [telemetry.boundary]
 files = []
+
+[references]
+books_dir = ""
+books_text_cache = ""

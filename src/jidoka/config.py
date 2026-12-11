@@ -252,6 +252,14 @@ class Config:
     def boundary_files(self) -> list[str]:
         return list(self.telemetry['boundary']['files'])
 
+    @property
+    def books_dir(self) -> str | None:
+        return self.values['references']['books_dir'] or None
+
+    @property
+    def books_text_cache(self) -> str | None:
+        return self.values['references']['books_text_cache'] or None
+
 
 def load_config(repo_root: Path | None) -> Config:
     schema = default_config()
